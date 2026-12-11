@@ -6,8 +6,6 @@ import {
   validateInviteCode,
   checkPasswordBreached,
   isPasswordLeaked,
-  hashTotpToken,
-  hashPasswordClient,
   formatApiErrorMessage
 } from "../../utils/auth";
 import {
@@ -19,7 +17,8 @@ import {
   getPasskeyRegistrationOptions,
   verifyPasskeyRegistration,
   ApiError,
-  e2ee
+  e2ee,
+  localDb
 } from "../../services";
 import { setAccessToken } from "../../utils/token";
 import { startPasskeyRegistration } from "../../utils/webauthn";
@@ -203,10 +202,11 @@ export const useSignupWizard = ({
         }
       }
 
-      if (res.recovery_keys && res.recovery_keys.length > 0) {
-        setTotpRecoveryKeys(res.recovery_keys);
+      if (totpRecoveryKeys && totpRecoveryKeys.length > 0) {
+        setSignupStep("recovery");
+      } else {
+        onSuccess();
       }
-      setSignupStep("recovery");
     } catch (err: any) {
       console.error("Passkey registration failed:", err);
       setPasskeyRegError(formatApiErrorMessage(err, t));
@@ -222,20 +222,22 @@ export const useSignupWizard = ({
     setTotpSetupError("");
     try {
       const rawToken = totpSetupToken.replace(/\s/g, "");
-      const salt = crypto.randomUUID();
-      const hashHex = await hashTotpToken(rawToken, salt);
-
-      const data = await confirmTotp({
+      const confirmPayload: Parameters<typeof confirmTotp>[0] = {
         secret: totpSetupData.secret,
-        totpTokenHash: hashHex,
-        salt
-      });
-      if (data.recovery_keys && data.recovery_keys.length > 0) {
-        setTotpRecoveryKeys(data.recovery_keys);
+        totpToken: rawToken
+      };
+      if (!isPasswordlessSignup && password) {
+        confirmPayload.password = password;
       }
-      setSignupStep("recovery");
-    } catch (err: any) {
-      setTotpSetupError(err.message || t("common.errorNetwork"));
+
+      await confirmTotp(confirmPayload);
+      if (totpRecoveryKeys && totpRecoveryKeys.length > 0) {
+        setSignupStep("recovery");
+      } else {
+        onSuccess();
+      }
+    } catch (err: unknown) {
+      setTotpSetupError(formatApiErrorMessage(err, t));
     } finally {
       setTotpSetupLoading(false);
     }
@@ -273,14 +275,15 @@ export const useSignupWizard = ({
         setLoading(false);
         return;
       }
-      const clientHash = await hashPasswordClient(password, username);
       const data = await signup({
         username,
-        password: clientHash,
+        password,
         turnstileToken,
         ...(requiresInviteCode ? { inviteCode: inviteCode.trim().toUpperCase() } : {})
       });
 
+      e2ee.clearStorage();
+      void localDb.clearAll();
       if (data.accessToken) {
         setAccessToken(data.accessToken);
       }
@@ -329,6 +332,8 @@ export const useSignupWizard = ({
         ...(requiresInviteCode ? { inviteCode: inviteCode.trim().toUpperCase() } : {})
       });
 
+      e2ee.clearStorage();
+      void localDb.clearAll();
       if (data.accessToken) {
         setAccessToken(data.accessToken);
       }

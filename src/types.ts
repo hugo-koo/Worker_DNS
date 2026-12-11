@@ -142,6 +142,9 @@ export interface Env {
   MAX_SYNC_DOMAINS?: string | number;
   MAX_LIST_DOMAINS?: string | number;
   MAX_LIST_BYTES?: string | number;
+  SYNC_SEGMENT_BYTES?: string | number;
+  SYNC_MAX_DOMAINS_PER_RUN?: string | number;
+  SYNC_MAX_BYTES_PER_RUN?: string | number;
   MAX_LOG_RETENTION_DAYS?: string | number;
   DEFAULT_LOG_RETENTION_DAYS?: string | number;
   ADMIN_USER_MAX_LOG_RETENTION_DAYS?: string | number;
@@ -149,6 +152,10 @@ export interface Env {
   NORMAL_USER_MAX_LOG_RETENTION_DAYS?: string | number;
   NORMAL_USER_DEFAULT_LOG_RETENTION_DAYS?: string | number;
   FAIL_OPEN_UPSTREAM?: string;
+  MIN_HTTP_VERSION?: string | number;
+  FORCE_PQC?: string | boolean;
+  /** Ephemeral E2EE log DEK rotation window in seconds (default: 14400 = 4 hours). */
+  E2EE_DEK_TTL_SEC?: string | number;
   CF_ZONE_ID?: string;
   CF_PURGE_TOKEN?: string;
   SESSION_LAST_ACTIVE_UPDATE_INTERVAL?: string | number;
@@ -244,6 +251,7 @@ export interface ProfileSettings {
   best_effort_ech?: {
     enabled: boolean;
     fronting_domain?: string;
+    skip_existing?: boolean;
   };
   ttl_override?: TtlOverrideSettings;
   pause_filtering?: PauseFilteringSettings;
@@ -344,6 +352,9 @@ export interface ResolutionResult {
   };
 }
 
+/** Normalized inbound DNS transport protocol label recorded on resolution logs. */
+export type DnsRequestProtocol = "DoH" | "DoH3" | "DoT" | "DoQ" | "Classic";
+
 export interface ResolutionLog {
   id?: number;
   profile_id: string;
@@ -353,6 +364,7 @@ export interface ResolutionLog {
   geo_country: string;
   domain: string;
   record_type: string;
+  protocol?: DnsRequestProtocol | string | null;
   action: string;
   reason?: string;
   answer?: string;
@@ -363,7 +375,8 @@ export interface ResolutionLog {
   latency?: number;
   ecs?: string;
   upstream?: string;
-  encrypt_version?: number; // 0: unencrypted, 1: pure P-256 legacy, 2: P256-MLKEM768 hourly KEM
+  upstream_protocol?: DnsRequestProtocol | string | null;
+  encrypt_version?: number; // 0: unencrypted, 1: pure P-256 legacy, 2: P256-MLKEM768 legacy, 3: ML-KEM-1024 CNSA 2.0
   kem_key_id?: string | null;
   kem_ct?: string | null;
   encrypted_payload?: string | null;
@@ -400,6 +413,7 @@ export interface Context {
   profileId: string;
   accessPointId?: string;
   accessPointName?: string;
+  protocol?: DnsRequestProtocol;
   startTime: number;
   env: Env;
   ctx: ExecutionContext;

@@ -4,6 +4,8 @@ import { clsx } from "clsx";
 import { useTranslation } from "react-i18next";
 import { Lock } from "lucide-react";
 import type {  LogEntry  } from "../types";
+import { RequestProtocolBadge } from "./RequestProtocolBadge";
+import { DomainIcon } from "../../../components/DomainIcon";
 
 export interface LogsListProps {
   logs: LogEntry[];
@@ -51,13 +53,7 @@ export const LogsList: React.FC<LogsListProps> = ({
               {isEncryptedLocked ? (
                 <Lock size={14} className="text-amber-500 shrink-0" />
               ) : (
-                <img
-                  src={`/api/icon/${log.domain.replace(/^\*\./, "")}.ico`}
-                  className="w-4 h-4 rounded-sm shrink-0"
-                  alt=""
-                  referrerPolicy="no-referrer"
-                  onError={(e) => (e.currentTarget.style.opacity = "0")}
-                />
+                <DomainIcon domain={log.domain} fallbackMode="hide" />
               )}
               <span className={clsx("font-bold text-sm truncate", { "italic text-gray-400 dark:text-gray-500": isEncryptedLocked })}>
                 {isEncryptedLocked ? t("logs.encryptedRecord", "[加密记录]") : log.domain}
@@ -94,6 +90,7 @@ export const LogsList: React.FC<LogsListProps> = ({
                   {log.access_point_name}
                 </span>
               )}
+              {log.protocol && <RequestProtocolBadge protocol={log.protocol} />}
             </div>
             <div className="text-[10px] opacity-40 font-mono italic">
               {log.latency ? `${log.latency}ms` : ""}

@@ -83,10 +83,11 @@ export async function showServerfullStatus(config: ServerfullConfig, envJwtSecre
         : Promise.resolve({ exists: false, statusText: 'Configuration Error (TURSO_DATABASE_URL or TURSO_AUTH_TOKEN missing)' }))
     : Promise.resolve(inspectDatabase(config.dbPath));
 
-  const [httpState, httpsState, udpState, dotState, dbStatus] = await Promise.all([
+  const [httpState, httpsState, udpState, tcpDnsState, dotState, dbStatus] = await Promise.all([
     probeTcpPort(config.httpPort, config.host),
     canProbeHttps ? probeTcpPort(config.httpsPort, config.host) : Promise.resolve('disabled' as const),
     !config.disableUdp ? probeUdpPort(config.udpPort, config.host) : Promise.resolve('disabled' as const),
+    !config.disableTcp ? probeTcpPort(config.udpPort, config.host) : Promise.resolve('disabled' as const),
     !config.disableDot ? probeTcpPort(config.dotPort, config.host) : Promise.resolve('disabled' as const),
     dbStatusPromise
   ]);
@@ -127,6 +128,14 @@ export async function showServerfullStatus(config: ServerfullConfig, envJwtSecre
       ? `udp://${config.host}:${config.udpPort} [Active / In Use${udpOccupantText}]`
       : `udp://${config.host}:${config.udpPort} [Stopped / Port Available]`;
 
+  const tcpDnsOccupant = (!config.disableTcp && tcpDnsState === 'active') ? getPortOccupant(config.udpPort, 'TCP') : null;
+  const tcpDnsOccupantText = tcpDnsOccupant ? `: ${formatOccupantSummary(tcpDnsOccupant)}` : '';
+  const tcpDnsStatusText = config.disableTcp
+    ? 'Disabled (--disable-tcp)'
+    : tcpDnsState === 'active'
+      ? `tcp://${config.host}:${config.udpPort} [Active / Listening${tcpDnsOccupantText}]`
+      : `tcp://${config.host}:${config.udpPort} [Stopped / Port Available]`;
+
   let dotStatusText = '';
   const domainPart = config.dotDomain ? ` (${config.dotDomain})` : '';
   if (config.disableDot) {
@@ -161,6 +170,7 @@ export async function showServerfullStatus(config: ServerfullConfig, envJwtSecre
       { label: 'Web Dashboard (HTTP)', value: httpStatusText },
       { label: 'Web Dashboard (HTTPS)', value: httpsStatusText },
       { label: 'Classic UDP DNS', value: udpStatusText },
+      { label: 'Classic TCP DNS', value: tcpDnsStatusText },
       { label: 'DNS over TLS (DoT)', value: dotStatusText }
     ]
   });
@@ -217,6 +227,10 @@ export async function showServerfullStatus(config: ServerfullConfig, envJwtSecre
     ? `Enabled (RFC 9460, Outer SNI: ${config.echFrontingDomain || 'cloudflare-ech.com'})`
     : 'Disabled';
 
+  const pqcPolicyText = config.forcePqc
+    ? 'Strict (FORCE_PQC=true: TLS 1.3 + X25519MLKEM768 only)'
+    : 'Preferred (X25519MLKEM768 -> X25519 / P-256 fallback)';
+
   const envSection = formatKeyValueSection({
     title: '\nEnvironment & Security:',
     items: [
@@ -229,12 +243,13 @@ export async function showServerfullStatus(config: ServerfullConfig, envJwtSecre
       { label: 'HTTP/3 (h3)', value: http3Status },
       { label: 'DNS over QUIC (DoQ)', value: doqStatus },
       { label: 'ECH (Encrypted Client Hello)', value: echStatus },
+      { label: 'TLS PQC Policy', value: pqcPolicyText },
       { label: 'Default Profile Key', value: defaultProfileText }
     ]
   });
 
   const tips: string[] = [];
-  if (httpState === 'free' && (udpState === 'free' || config.disableUdp)) {
+  if (httpState === 'free' && (udpState === 'free' || config.disableUdp) && (tcpDnsState === 'free' || config.disableTcp)) {
     const serviceInstallCmd = process.platform === 'win32'
       ? 'dns-worker service install (in Administrator terminal)'
       : 'sudo dns-worker service install';

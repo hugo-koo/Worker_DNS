@@ -13,11 +13,12 @@ import {
   generateSessionHash
 } from "../../lib/auth";
 import { importJwtSecret, signJWT } from "../../lib/jwt";
-import { verifyPassword } from "../../utils/crypto";
+import { verifyPassword, hashPassword } from "../../utils/crypto";
 import { verifyTOTPWithStep, findMatchingRecoveryKey, generateRecoveryKey, hashRecoveryKey } from "../../lib/totp";
 import { UserModel } from "../../models/user";
 import { PasskeyModel } from "../../models/passkey";
 import { ActivityLogModel } from "../../models/activityLog";
+import { resolveAccessTokenExpirationMinutes } from "../../constants/presets";
 import { SystemSettingsModel } from "../../models/systemSettings";
 import { cacheUtils } from "../../utils/cache";
 import { verifyTurnstile } from "./utils";
@@ -178,9 +179,9 @@ export async function handleLoginRequest(request: Request, env: Env): Promise<Re
     const user = await userModel.getById(userId);
     if (!user) return new Response("User not found", { status: 404 });
 
-    const { password, totpTokenHash, totpSalt, recoveryKey, passkeyAssertion, keepLoggedIn } = await request.json() as any;
+    const { password, totpToken, totpTokenHash, totpSalt, recoveryKey, passkeyAssertion, keepLoggedIn } = await request.json() as any;
 
-    let needsMigration = false;
+    const needsMigration = false;
 
     // Check MFA configuration & whether user chose "Other options" to authenticate via MFA directly
     const passkeyModel = new PasskeyModel(env.DB);
@@ -208,8 +209,9 @@ export async function handleLoginRequest(request: Request, env: Env): Promise<Re
       if (!password) {
         return new Response("Password is required", { status: 400 });
       }
-      if ((user.password_version ?? 1) === 2) {
-        // Nonce challenge-response validation
+      const pwdVersion = user.password_version ?? 1;
+      if (pwdVersion === 2) {
+        // Legacy v2 nonce challenge-response validation (kept for backward compatibility)
         const expectedResponse = await hmacSha256(user.hashed_password, nonce);
         if (password !== expectedResponse) {
           await cacheUtils.isRateLimited(cache, `login_fail:${clientIp}`, 100, 900);
@@ -221,8 +223,21 @@ export async function handleLoginRequest(request: Request, env: Env): Promise<Re
             return new Response(`Invalid password. ${remaining} attempt${remaining > 1 ? 's' : ''} remaining.`, { status: 400 });
           }
         }
+      } else if (pwdVersion === 3) {
+        // Standard v3 server-side salted verification
+        const passwordValid = await verifyPassword(password, user.hashed_password, 3);
+        if (!passwordValid) {
+          await cacheUtils.isRateLimited(cache, `login_fail:${clientIp}`, 100, 900);
+          await activityLog.record(userId, 'login_fail', clientIp, userAgent, { reason: 'wrong_password' });
+          const remaining = await recordFailedPreauthAttempt(cache, preauthToken, env);
+          if (remaining <= 0) {
+            return new Response("Invalid password", { status: 400 });
+          } else {
+            return new Response(`Invalid password. ${remaining} attempt${remaining > 1 ? 's' : ''} remaining.`, { status: 400 });
+          }
+        }
       } else {
-        // Plaintext validation (v1)
+        // Legacy v1 plaintext verification -> auto-upgrade in-place to v3
         const passwordValid = await verifyPassword(password, user.hashed_password, 1);
         if (!passwordValid) {
           await cacheUtils.isRateLimited(cache, `login_fail:${clientIp}`, 100, 900);
@@ -234,7 +249,12 @@ export async function handleLoginRequest(request: Request, env: Env): Promise<Re
             return new Response(`Invalid password. ${remaining} attempt${remaining > 1 ? 's' : ''} remaining.`, { status: 400 });
           }
         }
-        needsMigration = true;
+        try {
+          const upgradedHash = await hashPassword(password, 3);
+          await userModel.updatePassword(userId, upgradedHash, 3);
+        } catch (upgradeErr) {
+          console.warn("[Login] Non-critical v1->v3 password upgrade skipped:", upgradeErr);
+        }
       }
     }
 
@@ -270,7 +290,7 @@ export async function handleLoginRequest(request: Request, env: Env): Promise<Re
             expectedOrigin: `${url.protocol}//${url.host}`,
             expectedRpId: preauthState.rpId || url.hostname,
             previousSignCount: passkey.sign_count,
-            requireUserVerification: skipPasswordAllowed && !password
+            requireUserVerification: skipPasswordAllowed
           });
 
           await passkeyModel.updateUsage(passkey.id, signCount);
@@ -303,14 +323,16 @@ export async function handleLoginRequest(request: Request, env: Env): Promise<Re
           }
         }
         // 恢复密钥单次使用后立即轮换，旧密钥失效
-        const rotated = generateRecoveryKey();
+        const rotated = await generateRecoveryKey();
         const rotatedHash = await hashRecoveryKey(rotated);
         await userModel.updateRecoveryKeys(userId, [{ hash: rotatedHash }] as any);
         rotatedRecoveryKey = rotated;
         isRecoverySuccess = true;
         recoveryRemaining = 1;
-      } else if (hasTotp && totpTokenHash) {
-        const totpResult = await verifyTOTPWithStep(user.totp_secret || '', totpTokenHash, totpSalt);
+      } else if (hasTotp && (totpToken || totpTokenHash)) {
+        const totpResult = totpToken
+          ? await verifyTOTPWithStep(user.totp_secret || '', totpToken)
+          : await verifyTOTPWithStep(user.totp_secret || '', totpTokenHash, totpSalt);
         if (!totpResult.valid) {
           await activityLog.record(userId, 'totp_verify_fail', clientIp, userAgent);
           const remaining = await recordFailedPreauthAttempt(cache, preauthToken, env);
@@ -369,7 +391,7 @@ export async function handleLoginRequest(request: Request, env: Env): Promise<Re
 
     const secret = await getOrCreateJwtSecret(env);
     const jwtKey = await importJwtSecret(secret);
-    const expMinutes = Number(env.ACCESS_TOKEN_EXPIRATION_MINUTES) || 10;
+    const expMinutes = resolveAccessTokenExpirationMinutes(env);
     const accessToken = await signJWT({ 
       userId: userId, 
       role: user.role, 

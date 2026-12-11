@@ -12,10 +12,13 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'DNS Worker',
-      description: 'Privacy-First Protective DNS Resolver & DoH / DoT Server with Dual-Engine Architecture.',
+      description: 'Privacy-focused Protective DNS (domain-blocking system) supporting DoH, DoT, DoQ, Cloudflare Workers Edge, and standalone Serverfull deployment.',
       favicon: '/favicon.svg?v=2',
       logo: {
         src: './src/assets/logo.svg',
+      },
+      components: {
+        Head: './src/components/Head.astro',
       },
       social: [
         {
@@ -272,25 +275,6 @@ export default defineConfig({
             name: 'theme-color',
             content: '#3b82f6'
           }
-        },
-        {
-          tag: 'script',
-          attrs: {
-            type: 'application/ld+json'
-          },
-          content: JSON.stringify({
-            '@context': 'https://schema.org',
-            '@type': 'SoftwareApplication',
-            name: 'DNS Worker',
-            operatingSystem: 'Linux, Windows, macOS, Cloudflare Workers',
-            applicationCategory: 'NetworkingApplication',
-            description: 'Privacy-First Protective DNS Resolver & DoH / DoT Server with Dual-Engine Architecture.',
-            offers: {
-              '@type': 'Offer',
-              price: '0',
-              priceCurrency: 'USD'
-            }
-          })
         }
       ],
       sidebar: [
@@ -489,12 +473,12 @@ export default defineConfig({
               slug: 'advanced/tls-certs',
             },
             {
-              label: 'Post-Quantum Zero-Knowledge E2EE',
+              label: 'About Post-Quantum Resistance',
               translations: {
-                'zh-CN': '后量子零知识 E2EE',
-                'zh-cn': '后量子零知识 E2EE',
-                'zh-TW': '後量子零知識 E2EE',
-                'zh-tw': '後量子零知識 E2EE',
+                'zh-CN': '关于后量子抵御',
+                'zh-cn': '关于后量子抵御',
+                'zh-TW': '關於後量子抵禦',
+                'zh-tw': '關於後量子抵禦',
               },
               slug: 'advanced/pqc-e2ee',
             },
@@ -548,6 +532,57 @@ export default defineConfig({
                 'zh-tw': '資料留存、維護任務與生命週期',
               },
               slug: 'maintenance/lifecycle',
+            },
+          ],
+        },
+        {
+          label: 'WebMCP (AI Integration)',
+          translations: {
+            'zh-CN': 'MCP 与 AI 集成',
+            'zh-cn': 'MCP 与 AI 集成',
+            'zh-TW': 'MCP 與 AI 整合',
+            'zh-tw': 'MCP 與 AI 整合',
+          },
+          items: [
+            {
+              label: 'WebMCP Overview & Architecture',
+              translations: {
+                'zh-CN': 'WebMCP 总览与安全架构',
+                'zh-cn': 'WebMCP 总览与安全架构',
+                'zh-TW': 'WebMCP 總覽與安全架構',
+                'zh-tw': 'WebMCP 總覽與安全架構',
+              },
+              slug: 'mcp/overview',
+            },
+            {
+              label: 'Read-Only Diagnostics & Analytics',
+              translations: {
+                'zh-CN': '只读诊断与分析',
+                'zh-cn': '只读诊断与分析',
+                'zh-TW': '唯讀診斷與分析',
+                'zh-tw': '唯讀診斷與分析',
+              },
+              slug: 'mcp/diagnostics',
+            },
+            {
+              label: 'Rules & Filter Subscriptions',
+              translations: {
+                'zh-CN': '规则编排与列表订阅',
+                'zh-cn': '规则编排与列表订阅',
+                'zh-TW': '規則編排與清單訂閱',
+                'zh-tw': '規則編排與清單訂閱',
+              },
+              slug: 'mcp/rules-filtering',
+            },
+            {
+              label: 'Access Points, Profiles & Admin Ops',
+              translations: {
+                'zh-CN': '接入点、策略与运维观测',
+                'zh-cn': '接入点、策略与运维观测',
+                'zh-TW': '接入點、策略與運維觀測',
+                'zh-tw': '接入點、策略與運維觀測',
+              },
+              slug: 'mcp/access-ops',
             },
           ],
         },

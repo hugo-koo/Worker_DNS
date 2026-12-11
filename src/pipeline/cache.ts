@@ -93,8 +93,8 @@ export class SizeCappedMap<K, V> extends Map<K, V> {
 }
 
 // --- L1 Memory Cache (Isolate 全局，容量硬性限制) ---
-// 布隆过滤器占用较大（每个 ~2.4MB），限制最多缓存 3 个 Profile，内存硬顶为 ~7.2MB，规避 GC 抖动崩溃
-export const bloomMemoryMap = new SizeCappedMap<string, { bloom: BloomFilter; ts: number }>(3);
+// 布隆过滤器占用较大（5M @ p=0.0001 约 ~12MB），限制最多缓存 2 个 Profile，内存硬顶约 ~24MB
+export const bloomMemoryMap = new SizeCappedMap<string, { bloom: BloomFilter; ts: number }>(2);
 
 // 基础配置体积较小，允许缓存 200 个 Profile
 export const configCache = new SizeCappedMap<string, ConfigCacheEntry>(200);
@@ -116,16 +116,112 @@ export const dnsCache = new SizeCappedMap<string, DnsCacheEntry>(
 
 let lastDnsSweepAt = 0;
 
+const CACHE_KEY_TEXT_ENCODER = new TextEncoder();
+
+let cacheKeyIsolateSalt: string | null = null;
+
 /**
- * Computes an opaque SHA-256 digest key for the Worker in-memory DNS cache so
+ * Lazily generates an isolate-ephemeral 128-bit random salt inside request/handler scope
+ * so cached DNS domain digests cannot be precomputed offline while complying with Cloudflare
+ * Workers' restriction against `crypto.getRandomValues()` in top-level module scope.
+ */
+function getCacheKeyIsolateSalt(): string {
+  if (cacheKeyIsolateSalt !== null) return cacheKeyIsolateSalt;
+  const saltBytes = new Uint8Array(16);
+  crypto.getRandomValues(saltBytes);
+  cacheKeyIsolateSalt = Array.from(saltBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return cacheKeyIsolateSalt;
+}
+
+interface NodeCryptoBuiltin {
+  createHash: (algorithm: string) => {
+    update: (data: Uint8Array) => {
+      digest: (encoding: "hex") => string;
+    };
+  };
+}
+
+let cachedNodeCrypto: NodeCryptoBuiltin | null | undefined;
+
+function getNodeCryptoSync(): NodeCryptoBuiltin | null {
+  if (cachedNodeCrypto !== undefined) return cachedNodeCrypto;
+  try {
+    const proc = typeof process !== "undefined"
+      ? (process as unknown as { getBuiltinModule?: (name: string) => unknown })
+      : null;
+    const mod = proc?.getBuiltinModule?.("node:crypto") as NodeCryptoBuiltin | undefined;
+    cachedNodeCrypto = mod && typeof mod.createHash === "function" ? mod : null;
+  } catch {
+    cachedNodeCrypto = null;
+  }
+  return cachedNodeCrypto;
+}
+
+/**
+ * Extracts a cache isolation suffix covering DNS Checking-Disabled (CD),
+ * EDNS0 presence / DNSSEC-OK (DO) flag heuristics, and normalized client IP (/24 or /48) ECS bucket.
+ */
+export function buildDnsQueryVariantKey(request: Request, queryRaw: Uint8Array): string {
+  const cdFlag = queryRaw.length >= 4 && (queryRaw[3] & 0x10) !== 0 ? "cd1" : "cd0";
+  const hasAr = queryRaw.length >= 12 && ((queryRaw[10] << 8) | queryRaw[11]) > 0 ? "ar1" : "ar0";
+  const clientIp = (request.headers.get("CF-Connecting-IP") || "").trim();
+  let ecsBucket = "";
+  if (clientIp.includes(".")) {
+    const parts = clientIp.split(".");
+    if (parts.length === 4) ecsBucket = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+  } else if (clientIp.includes(":")) {
+    const parts = clientIp.split(":").slice(0, 3);
+    if (parts.length > 0) ecsBucket = `${parts.join(":")}::/48`;
+  }
+  return `${cdFlag}:${hasAr}:${ecsBucket}`;
+}
+
+/**
+ * Synchronously computes an opaque SHA-256 hex digest key when `node:crypto` is available
+ * (Node.js / Bun Serverfull), eliminating async WebCrypto IPC overhead on the hot path.
+ * Returns `null` on edge runtimes where only WebCrypto (`crypto.subtle`) is available.
+ *
+ * @param profileId - Active profile identifier.
+ * @param domain - Queried domain name.
+ * @param recordType - DNS record type.
+ * @param variantKey - Optional CD/EDNS0/ECS isolation key suffix.
+ * @returns SHA-256 hex key or `null` when synchronous crypto is unavailable.
+ */
+export function computeDnsCacheKeySync(
+  profileId: string,
+  domain: string,
+  recordType: string,
+  variantKey: string = ""
+): string | null {
+  const nodeCrypto = getNodeCryptoSync();
+  if (!nodeCrypto) return null;
+
+  const raw = CACHE_KEY_TEXT_ENCODER.encode(
+    `${getCacheKeyIsolateSalt()}\0${profileId}\0${domain.toLowerCase()}\0${recordType}\0${variantKey}`
+  );
+  try {
+    return nodeCrypto.createHash("sha256").update(raw).digest("hex");
+  } finally {
+    zeroizeBuffer(raw);
+  }
+}
+
+/**
+ * Computes an opaque salted SHA-256 digest key for the Worker in-memory DNS cache so
  * plaintext queried domain names are not retained as enumerable Map keys.
  */
 export async function computeDnsCacheKey(
   profileId: string,
   domain: string,
-  recordType: string
+  recordType: string,
+  variantKey: string = ""
 ): Promise<string> {
-  const raw = new TextEncoder().encode(`${profileId}\0${domain.toLowerCase()}\0${recordType}`);
+  const syncDigest = computeDnsCacheKeySync(profileId, domain, recordType, variantKey);
+  if (syncDigest !== null) return syncDigest;
+
+  const raw = CACHE_KEY_TEXT_ENCODER.encode(
+    `${getCacheKeyIsolateSalt()}\0${profileId}\0${domain.toLowerCase()}\0${recordType}\0${variantKey}`
+  );
   try {
     const digest = await crypto.subtle.digest("SHA-256", raw);
     const bytes = new Uint8Array(digest);
@@ -301,17 +397,10 @@ export const pipelineCache = {
     }
 
     // 清理 L1 (内存)
-    configCache.delete(profileId);
-    adguardMemoryMap.delete(profileId);
-    if (clearBloom) {
-      bloomMemoryMap.delete(profileId);
-    }
-    profileKeyMemoryMap.clear();
-    defaultProfileMemoryCache = null;
-    for (const [key, entry] of dnsCache.entries()) {
-      if (entry.profileId === profileId || key.startsWith(`${profileId}:`)) {
-        dnsCache.delete(key);
-      }
+    await clearLocalProfileCache(profileId, clearBloom, false);
+
+    if (profileCacheInvalidatePublisher) {
+      profileCacheInvalidatePublisher(profileId, clearBloom);
     }
     
     // 清理 L2 (本地数据中心 Cache API)
@@ -344,3 +433,51 @@ export const pipelineCache = {
     }
   }
 };
+
+type ProfileCacheInvalidatePublisher = (profileId: string, clearBloom: boolean) => void;
+let profileCacheInvalidatePublisher: ProfileCacheInvalidatePublisher | null = null;
+
+/**
+ * Registers a cluster IPC publisher to propagate profile/settings/rule cache evictions across workers.
+ */
+export function registerProfileCacheInvalidatePublisher(publisher: ProfileCacheInvalidatePublisher): void {
+  profileCacheInvalidatePublisher = publisher;
+}
+
+/**
+ * Clears L1 and local L2 MemoryCache entries for a profile without broadcasting back over IPC.
+ */
+export async function clearLocalProfileCache(
+  profileId: string,
+  clearBloom: boolean = true,
+  clearL2: boolean = true
+): Promise<void> {
+  configCache.delete(profileId);
+  adguardMemoryMap.delete(profileId);
+  if (clearBloom) {
+    bloomMemoryMap.delete(profileId);
+  }
+  profileKeyMemoryMap.clear();
+  defaultProfileMemoryCache = null;
+  for (const [key, entry] of dnsCache.entries()) {
+    if (entry.profileId === profileId || key.startsWith(`${profileId}:`)) {
+      dnsCache.delete(key);
+    }
+  }
+  if (clearL2) {
+    try {
+      if (typeof caches !== "undefined" && caches && (caches as any).default) {
+        const cache = (caches as any).default;
+        const tasks: Promise<any>[] = [
+          cacheUtils.delete(cache, `${PROFILE_CACHE_KEY_PREFIX}:${profileId}`),
+          cacheUtils.delete(cache, `profile_v7:${profileId}`),
+          cacheUtils.delete(cache, `profile_v6:${profileId}`)
+        ];
+        if (clearBloom) {
+          tasks.push(cacheUtils.delete(cache, `bloom-bin:${profileId}`));
+        }
+        await Promise.all(tasks);
+      }
+    } catch {}
+  }
+}

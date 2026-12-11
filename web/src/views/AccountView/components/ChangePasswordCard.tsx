@@ -40,6 +40,7 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
   const [oldPassword, setOldPassword] = useState("");
   const [showOldPassword, setShowOldPassword] = useState(false);
   const [totpToken, setTotpToken] = useState("");
+  const [shouldAutoFocusTotp, setShouldAutoFocusTotp] = useState<boolean>(false);
   const [newPassword, setNewPassword] = useState("");
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [newPasswordFocused, setNewPasswordFocused] = useState(false);
@@ -87,7 +88,7 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
         setLoading(false);
         return;
       }
-      const newPasswordPayload = await hashPasswordClient(newPassword, me.username);
+      const newPasswordPayload = newPassword;
 
       if (authMethod === "passkey") {
         const options = await getPasskeyAuthOptions();
@@ -105,16 +106,8 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
           setLoading(false);
           return;
         }
-        const salt = crypto.randomUUID();
-        const msgBuffer = new TextEncoder().encode(totpToken + salt);
-        const hashBuffer = await crypto.subtle.digest("SHA-256", msgBuffer);
-        const totpTokenHash = Array.from(new Uint8Array(hashBuffer))
-          .map((b) => b.toString(16).padStart(2, "0"))
-          .join("");
-
         await updatePassword({
-          totpTokenHash,
-          totpSalt: salt,
+          totpToken,
           newPassword: newPasswordPayload
         });
       } else {
@@ -186,6 +179,7 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
                   text={t("account.mfa.password", "Password")}
                   onClick={() => {
                     setAuthMethod("password");
+                    setShouldAutoFocusTotp(false);
                     setMessage(null);
                   }}
                 />
@@ -199,6 +193,7 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
                   text={t("account.mfa.passkey", "Passkey")}
                   onClick={() => {
                     setAuthMethod("passkey");
+                    setShouldAutoFocusTotp(false);
                     setMessage(null);
                   }}
                 />
@@ -212,6 +207,7 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
                   text={t("account.mfa.totp", "TOTP")}
                   onClick={() => {
                     setAuthMethod("totp");
+                    setShouldAutoFocusTotp(true);
                     setMessage(null);
                   }}
                 />
@@ -255,6 +251,7 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
               value={totpToken}
               onChange={setTotpToken}
               disabled={loading}
+              autoFocus={shouldAutoFocusTotp}
             />
           </FormGroup>
         )}
@@ -305,6 +302,11 @@ export const ChangePasswordCard: React.FC<ChangePasswordCardProps> = ({ me, onRe
           intent={authMethod === "passkey" ? Intent.PRIMARY : Intent.WARNING}
           type="submit"
           loading={loading}
+          disabled={
+            !PASSWORD_REGEX.test(newPassword) ||
+            (!isPasswordlessAccount && authMethod === "password" && !oldPassword) ||
+            (authMethod === "totp" && totpToken.replace(/\D/g, "").length !== 6)
+          }
           icon={authMethod === "passkey" ? <Key size={16} /> : undefined}
           text={
             isPasswordlessAccount

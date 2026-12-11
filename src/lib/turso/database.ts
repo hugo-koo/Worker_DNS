@@ -19,6 +19,7 @@ import {
   fromHranaValue
 } from './protocol';
 import { normalizeTursoUrl, isTursoQuotaError } from './config';
+import { isForcePqcEnabled } from '../../utils/tlsConfig';
 import { splitSqlStatements } from './sql';
 import { TursoD1PreparedStatement } from './statement';
 
@@ -35,15 +36,27 @@ export class TursoD1Database implements D1Database {
   private readQuotaBlockedMessage = '';
   private readonly readQuotaCooldownMs = 60_000;
 
-  constructor(url: string, authToken: string) {
+  constructor(url: string, authToken: string, forcePqc?: boolean) {
     this.url = url;
     this.authToken = authToken;
-    this.endpoint = `${normalizeTursoUrl(url)}/v2/pipeline`;
+    const normalized = normalizeTursoUrl(url);
+    const strictPqc = forcePqc ?? isForcePqcEnabled();
+    if (strictPqc && !normalized.toLowerCase().startsWith('https://')) {
+      throw new Error('[Turso D1] FORCE_PQC=true forbids plaintext http:// Turso URLs; use https:// or libsql://.');
+    }
+    this.endpoint = `${normalized}/v2/pipeline`;
   }
 
   private isReadOnlyQuery(sql: string): boolean {
     const trimmed = sql.trim().toUpperCase();
-    return trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA');
+    if (!trimmed.startsWith('SELECT') && !trimmed.startsWith('PRAGMA')) {
+      return false;
+    }
+    // Never cache security-sensitive auth, session, credential, or access-key tables per-isolate
+    if (/\b(USERS|SESSIONS|PASSKEYS|PENDING_TOTP_SESSIONS|USER_LOG_KEYS|USER_PASSKEY_WRAPPED_KEYS|USER_RECOVERY_WRAPPED_KEYS|INVITE_CODES|ACCESS_POINTS)\b/.test(trimmed)) {
+      return false;
+    }
+    return true;
   }
 
   /**

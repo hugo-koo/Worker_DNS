@@ -140,6 +140,74 @@ async function runTests(): Promise<void> {
   // Case G: Direct connection with explicitly trusted proxy configured
   assert.strictEqual(extractClientIp(headersF, '93.184.216.34', '93.184.216.34'), '1.1.1.1', 'Must honor headers from explicitly trusted proxy');
 
+  // Case H: Connection directly from Cloudflare edge proxy IP (IPv4 & IPv6) must trust CF-Connecting-IP without manual TRUSTED_PROXIES
+  const headersCfEdge = new Headers({
+    'CF-Connecting-IP': '198.51.100.77',
+    'CF-IPCountry': 'JP',
+    'X-Forwarded-For': '198.51.100.77, 104.22.222.144'
+  });
+  assert.strictEqual(
+    extractClientIp(headersCfEdge, '104.22.222.144'),
+    '198.51.100.77',
+    'Must honor CF-Connecting-IP when connecting from Cloudflare IPv4 proxy CIDR'
+  );
+  assert.strictEqual(
+    extractClientIp(headersCfEdge, '2400:cb00:2048::1'),
+    '198.51.100.77',
+    'Must honor CF-Connecting-IP when connecting from Cloudflare IPv6 proxy CIDR'
+  );
+  const headersTrueClient = new Headers({ 'True-Client-IP': '203.0.113.55' });
+  assert.strictEqual(
+    extractClientIp(headersTrueClient, '104.22.222.144'),
+    '203.0.113.55',
+    'Must honor True-Client-IP from Cloudflare edge proxy when CF-Connecting-IP is absent'
+  );
+
+  // Case I: Docker bridge / RFC 1918 / IPv6 ULA reverse proxy hops forwarding Cloudflare real client IP
+  const headersDockerCaddy = new Headers({
+    'CF-Connecting-IP': '159.223.80.10',
+    'X-Real-IP': '172.69.176.136',
+    'X-Forwarded-For': '159.223.80.10, 172.69.176.136'
+  });
+  assert.strictEqual(
+    extractClientIp(headersDockerCaddy, '172.18.0.2'),
+    '159.223.80.10',
+    'Must trust Docker bridge IPv4 proxy hop without manual TRUSTED_PROXIES'
+  );
+  assert.strictEqual(
+    extractClientIp(headersDockerCaddy, '10.0.0.5'),
+    '159.223.80.10',
+    'Must trust 10.0.0.0/8 private proxy hop without manual TRUSTED_PROXIES'
+  );
+  assert.strictEqual(
+    extractClientIp(headersDockerCaddy, 'fd00::2'),
+    '159.223.80.10',
+    'Must trust IPv6 ULA proxy hop without manual TRUSTED_PROXIES'
+  );
+
+  // Case J: Downstream proxy overwrote CF-Connecting-IP with Cloudflare edge IP while X-Forwarded-For/True-Client-IP kept real client
+  const headersClobberedCf = new Headers({
+    'CF-Connecting-IP': '172.69.176.136',
+    'X-Real-IP': '104.22.222.137',
+    'X-Forwarded-For': '159.223.80.10, 172.69.176.136'
+  });
+  assert.strictEqual(
+    extractClientIp(headersClobberedCf, '127.0.0.1'),
+    '159.223.80.10',
+    'Must skip Cloudflare proxy hop IPs when X-Forwarded-For holds the genuine client IP'
+  );
+
+  // Case K: LAN client behind local Caddy (no public IP in headers) must still resolve LAN client IP instead of 127.0.0.1
+  const headersLanClient = new Headers({
+    'X-Real-IP': '192.168.1.50',
+    'X-Forwarded-For': '192.168.1.50'
+  });
+  assert.strictEqual(
+    extractClientIp(headersLanClient, '127.0.0.1'),
+    '192.168.1.50',
+    'Must preserve LAN client IP behind local reverse proxy'
+  );
+
   // 7. Test getFlagEmoji behavior (LAN, UN, UNKNOWN, Country Codes)
   console.log('>>> [TEST] 7. getFlagEmoji mapping');
   const { getFlagEmoji } = await import('../web/src/utils/getFlagEmoji');

@@ -1,6 +1,6 @@
 import { Env, User, ExecutionContext } from "../../../types";
 import { generateSessionHash } from "../../../utils/crypto";
-import { UserModel, StoredRecoveryKey } from "../../../models/user";
+import { UserModel } from "../../../models/user";
 import { ActivityLogModel } from "../../../models/activityLog";
 import { PasskeyModel } from "../../../models/passkey";
 import { PASSKEY_NAME_REGEX } from "../../../utils/validator";
@@ -11,7 +11,6 @@ import {
   verifyAuthenticationResponse
 } from "../../../lib/webauthn";
 import { cacheUtils } from "../../../utils/cache";
-import { generateRecoveryKeys, hashRecoveryKey } from "../../../lib/totp";
 import { verifyUserReauth, ReauthPayload } from "./reauth";
 import { ensureDemoDataSeeded } from "../../../lib/demoMode";
 
@@ -222,8 +221,7 @@ export async function handlePasskeysRequest(
         displayName: userDisplayName
       },
       pubKeyCredParams: [
-        { type: "public-key", alg: -7 }, // ES256
-        { type: "public-key", alg: -257 } // RS256
+        { type: "public-key", alg: -7 } // ES256 (legacy -257 RS256 retained read-only during assertion verification)
       ],
       authenticatorSelection: {
         userVerification: "preferred",
@@ -260,8 +258,8 @@ export async function handlePasskeysRequest(
     const dbUserBefore = await userModel.getById(user.id);
     if (!dbUserBefore) return new Response("User not found", { status: 404 });
     const existingPasskeysBefore = await passkeyModel.listByUser(user.id);
-    // Require step-up reauth when adding a passkey to an account that already has MFA enabled
-    if (dbUserBefore.totp_enabled || existingPasskeysBefore.length > 0) {
+    // Require step-up reauth when adding a passkey to an account with existing MFA or password
+    if (dbUserBefore.totp_enabled || existingPasskeysBefore.length > 0 || dbUserBefore.has_password !== 0) {
       const authResult = await verifyUserReauth(dbUserBefore, body, env, request, { sessionId: user.sessionId });
       if (!authResult.success) {
         return new Response(authResult.error || "Re-authentication required", { status: 403 });
@@ -303,55 +301,15 @@ export async function handlePasskeysRequest(
         aaguid: parsed.aaguid
       });
 
-      // Automatically enable passwordless login upon initial Passkey configuration
-      // (matching initial TOTP enrollment), while preserving explicit user preference
-      // when adding subsequent backup Passkeys.
+      // Only force passwordless mode when the account has no password;
+      // preserve explicit user preference on password-enabled accounts.
       const enablePasswordless =
-        dbUserBefore.has_password === 0 ||
-        (existingPasskeysBefore.length === 0 ? true : !!dbUserBefore.totp_skip_password);
+        dbUserBefore.has_password === 0 || !!dbUserBefore.totp_skip_password;
       await userModel.updateTOTPSettings(user.id, enablePasswordless);
-
-      const dbUser = await userModel.getById(user.id);
-      let recoveryKeys: string[] = [];
-      if (dbUser) {
-        let hasExistingRecoveryKeys = false;
-        if (dbUser.totp_recovery_keys) {
-          try {
-            const parsed = typeof dbUser.totp_recovery_keys === "string"
-              ? JSON.parse(dbUser.totp_recovery_keys)
-              : dbUser.totp_recovery_keys;
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              hasExistingRecoveryKeys = true;
-            }
-          } catch {
-            if (dbUser.totp_recovery_keys.length > 0) {
-              hasExistingRecoveryKeys = true;
-            }
-          }
-        } else if (dbUser.totp_recovery_keys_encrypted) {
-          hasExistingRecoveryKeys = true;
-        }
-
-        // Only generate emergency recovery keys if the account does not already have recovery keys configured.
-        // Existing recovery keys (hashed or envelope-encrypted) must never be overwritten on passkey addition.
-        if (!hasExistingRecoveryKeys) {
-          const plaintextKeys = generateRecoveryKeys();
-          const storedItems: StoredRecoveryKey[] = await Promise.all(
-            plaintextKeys.map(async (k) => ({
-              hash: await hashRecoveryKey(k)
-            }))
-          );
-          await userModel.updateRecoveryKeys(user.id, storedItems);
-          recoveryKeys = plaintextKeys;
-        }
-      }
 
       await activityLog.record(user.id, "passkey_registered", clientIp, userAgent, { name: passkeyName }, sessionHash);
       return new Response(
-        JSON.stringify({
-          ...created,
-          recovery_keys: recoveryKeys.length > 0 ? recoveryKeys : undefined
-        }),
+        JSON.stringify(created),
         {
           status: 201,
           headers: { "Content-Type": "application/json" }

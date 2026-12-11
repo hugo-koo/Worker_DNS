@@ -316,7 +316,7 @@ export function formatApiErrorMessage(err: any, t: TranslationFunction): string 
   if (bodyText === "invalid_credentials" || bodyText === "user_not_found") {
     return t("auth.authFailed", "Authentication failed, please check your username or password.");
   }
-  if (bodyText === "invalid_totp") {
+  if (bodyText === "invalid_totp" || bodyText === "Invalid TOTP code") {
     return t("auth.invalidTotp", "Invalid TOTP verification code.");
   }
   if (bodyText === "invalid_turnstile" || bodyText === "turnstile_failed") {
@@ -394,6 +394,9 @@ export function formatApiErrorMessage(err: any, t: TranslationFunction): string 
         }
       }
       if (parsed.message && typeof parsed.message === "string") {
+        if (parsed.message === "Invalid TOTP code") {
+          return t("auth.invalidTotp", "Invalid TOTP verification code.");
+        }
         return parsed.message;
       }
     } catch {
@@ -592,20 +595,72 @@ export async function hmacSha256(key: string, data: string): Promise<string> {
 }
 
 /**
- * Computes the PBKDF2 client hash of a 4-digit PIN for session locking,
- * reusing the client-side password hashing scheme (600,000 iterations).
+ * Computes the PBKDF2 client hash of a 4-digit PIN for session locking (legacy v1),
+ * retained for unlocking pre-v2 PBKDF2-stretched PIN accounts.
  */
 export async function hashPin(pin: string, salt: string): Promise<string> {
   return hashPasswordClient(pin, salt);
 }
 
 /**
- * Hashes the client pinHash with a nonce challenge.
- * Uses 10,000 iterations to be fully compatible with Cloudflare Workers limits.
+ * Computes the fast v2 PIN verifier (`"v2:" + SHA-256(pin:userId)`) without 600k PBKDF2 iterations,
+ * because a 4-digit PIN (10,000 combinations) relies on server-side nonce challenge and 3-try lockout.
+ *
+ * @param pin - 4-digit numeric PIN.
+ * @param userId - Account user ID used as domain-separation salt.
+ * @returns Prefixed v2 verifier string (`v2:<64-hex>`).
+ */
+export async function hashPinV2(pin: string, userId: string): Promise<string> {
+  const hashHex = await hashTotpToken(pin, `:${userId}`);
+  return `v2:${hashHex}`;
+}
+
+/**
+ * Legacy helper retained for pre-v2 PBKDF2-stretched PIN nonce challenges.
  */
 export async function hashChallenge(pinHash: string, nonce: string): Promise<string> {
   return hashPasswordClient(pinHash, nonce, 10000);
 }
+
+import {
+  generateMnemonic128,
+  validateMnemonic128,
+  validateLegacyRecoveryGroup,
+  validateLegacy30DigitKey,
+  validateRecoveryKeyInput,
+  normalizeRecoveryKeyForHash,
+  isWordInBip39List,
+  splitMnemonicWords,
+  suggestBip39Words,
+  detectRecoveryKeyFormat,
+  MNEMONIC_WORD_COUNT,
+  LEGACY_RECOVERY_GROUP_COUNT,
+  LEGACY_RECOVERY_GROUP_LENGTH,
+  LEGACY_RECOVERY_DIGIT_COUNT,
+  type RecoveryKeyFormat,
+  type RecoveryKeyValidationReason,
+  type RecoveryKeyValidationResult,
+} from "../../../src/lib/crypto/bip39";
+
+export {
+  generateMnemonic128,
+  validateMnemonic128,
+  validateLegacyRecoveryGroup,
+  validateLegacy30DigitKey,
+  validateRecoveryKeyInput,
+  normalizeRecoveryKeyForHash,
+  isWordInBip39List,
+  splitMnemonicWords,
+  suggestBip39Words,
+  detectRecoveryKeyFormat,
+  MNEMONIC_WORD_COUNT,
+  LEGACY_RECOVERY_GROUP_COUNT,
+  LEGACY_RECOVERY_GROUP_LENGTH,
+  LEGACY_RECOVERY_DIGIT_COUNT,
+  type RecoveryKeyFormat,
+  type RecoveryKeyValidationReason,
+  type RecoveryKeyValidationResult,
+};
 
 /**
  * Validates a single 6-digit recovery key group using the Modulo 11 check algorithm.
@@ -615,23 +670,24 @@ export async function hashChallenge(pinHash: string, nonce: string): Promise<str
  * @returns boolean indicating validity
  */
 export function validateRecoveryGroup(group: string): boolean {
-  if (!/^\d{6}$/.test(group.trim())) return false;
-  const num = parseInt(group.trim(), 10);
-  return num % 11 === 0;
+  return validateLegacyRecoveryGroup(group);
 }
 
 /**
- * Formats a raw 30-digit recovery string into 5 groups of 6 digits separated by hyphens.
+ * Formats a raw recovery key (either 12-word BIP-39 mnemonic or 30-digit legacy string).
  *
- * @param raw - Raw numeric string
+ * @param raw - Raw recovery key string
  * @returns Formatted recovery key
  */
 export function formatRecoveryKey(raw: string): string {
-  const digits = raw.replace(/\D/g, '').slice(0, 30);
+  if (/[a-z]/i.test(raw)) {
+    return splitMnemonicWords(raw).slice(0, MNEMONIC_WORD_COUNT).join(" ");
+  }
+  const digits = raw.replace(/\D/g, "").slice(0, LEGACY_RECOVERY_DIGIT_COUNT);
   const groups: string[] = [];
   for (let i = 0; i < digits.length; i += 6) {
     groups.push(digits.slice(i, i + 6));
   }
-  return groups.join('-');
+  return groups.join("-");
 }
 

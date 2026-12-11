@@ -11,7 +11,7 @@ import {
   Classes
 } from "@blueprintjs/core";
 import { ShieldAlert, Lock, Key, ShieldCheck } from "lucide-react";
-import { hashPasswordClient, hashTotpToken, formatApiErrorMessage } from "../../../utils/auth";
+import { hashPasswordClient, formatApiErrorMessage } from "../../../utils/auth";
 import { clearPin, getPasskeyAuthOptions, type VerifyIdentityPayload } from "../../../services/account";
 import type { UserInfo } from "../../../services";
 import { DigitInput } from "../../../components/DigitInput";
@@ -71,10 +71,7 @@ export const DisablePinDialog: React.FC<DisablePinDialogProps> = ({
           setLoading(false);
           return;
         }
-        const salt = crypto.randomUUID();
-        const hashHex = await hashTotpToken(finalTotp, salt);
-        verificationPayload.totpTokenHash = hashHex;
-        verificationPayload.totpSalt = salt;
+        verificationPayload.totpToken = finalTotp;
       } else {
         if (!verifyPassword) {
           setError(t("auth.passwordRequired", "Password is required for verification"));
@@ -233,7 +230,15 @@ export const DisablePinDialog: React.FC<DisablePinDialogProps> = ({
         <div className={Classes.DIALOG_FOOTER}>
           <div className={Classes.DIALOG_FOOTER_ACTIONS}>
             <Button onClick={handleClose}>{t("common.cancel", "Cancel")}</Button>
-            <Button type="submit" intent={Intent.DANGER} loading={loading}>
+            <Button
+              type="submit"
+              intent={Intent.DANGER}
+              loading={loading}
+              disabled={
+                (authMethod === "password" && !verifyPassword) ||
+                (authMethod === "totp" && verifyTotp.replace(/\D/g, "").length !== 6)
+              }
+            >
               {t("common.disable", "Disable")}
             </Button>
           </div>

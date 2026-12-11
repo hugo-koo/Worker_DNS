@@ -26,8 +26,10 @@ sequenceDiagram
     participant Browser as 浏览器客户端
     participant Server as DNS Worker 服务端
 
-    Browser->>Server: POST /api/auth/login (密码 + 随机数 Nonce)
-    Note over Server: PBKDF2-HMAC-SHA256 校验
+    Browser->>Server: POST /api/auth/prelogin (用户名)
+    Server-->>Browser: 返回 serverSalt 与防重放 Challenge Nonce
+    Browser->>Server: POST /api/auth/login (PBKDF2 / HMAC-SHA256 挑战响应 + Nonce)
+    Note over Server: 服务端校验 HMAC 挑战 (v2) 或 100k PBKDF2 (v1)
     Server-->>Browser: Access Token (内存) + Refresh Token (Cookie)
     Browser->>Server: 授权 API 调用 (Authorization: Bearer)
     Browser->>Server: POST /api/auth/refresh (RTR 宽限窗口)
@@ -38,7 +40,8 @@ sequenceDiagram
 ### 核心安全防线
 - **硬件通行密钥 (WebAuthn)**：支持 Touch ID、Face ID、Windows Hello 及 YubiKey 生物认证，彻底阻断撞库与钓鱼攻击。
 - **随机数防重放**：所有敏感操作均包含加密随机数，杜绝重放攻击。
-- **非可导出 Web Crypto 密钥**：前端私钥运算（如后量子 ML-KEM、AES-GCM 日志解密）在独立 Web Worker 中使用不可导出的 Web Crypto API 原生对象执行。
+- **非可导出 Web Crypto 密钥与 E2EE 零明文落盘**：前端私钥运算（如后量子 ML-KEM、AES-GCM 日志解密）在独立 Web Worker 中使用不可导出的 Web Crypto API 原生对象执行；开启 E2EE 后本地 SQLite WASM 强制运行在纯内存瞬态模式（不向 OPFS 写入明文），并在锁定、超时或 `pagehide` 时自动清空本地数据与缓存。
+- **客户端直连图标与严格 CSP 防护**：站点图标直接由浏览器向 `https://icons.duckduckgo.com/ip3/` 请求（由 Service Worker 配合 `credentials: "omit"` 与 `no-referrer` 在本地缓存），并严格过滤内网域名、IP 与 `.arpa` 记录，彻底消除向后端泄露解密域名明文的风险；同时响应头 `Content-Security-Policy` 强制执行 `script-src-attr 'none'`、`object-src 'none'` 与 `base-uri 'self'`。
 - **单次刷新令牌轮换 (RTR)**：Refresh Token 具备一次性属性，每次换发新 Token 时旧 Token 立即吊销。
 - **并发宽限窗口**：在多浏览器标签页并发请求时，通过原子 15 秒宽限期（`ROTATION_GRACE_PERIOD_SECONDS = 15`）避免误判登出。
 
@@ -50,32 +53,70 @@ sequenceDiagram
 
 <Image src={mfaImg} alt="账户安全设置：多因素认证、通行密钥与后量子 E2EE" format="webp" />
 
-服务端存储的敏感数据（包括用户会话令牌与加密查询日志）由两层信封加密机制保护：
+服务端落盘的多因素认证（MFA）敏感凭据——即 **TOTP 密钥（`totp_secret`）与 TOTP 恢复码（`totp_recovery_keys`）**——采用两层信封加密机制（`src/utils/envelope.ts`）保护*（DNS 查询日志则使用由客户端持有私钥的 PQC E2EE 端到端加密）*：
+
+- **KEK 密钥派生**：使用 **HKDF-SHA256** 从环境变量 `KEK_v<N>` 派生带版本上下文的 256-bit AES-GCM 密钥（兼容历史 `SHA-256` 派生及 `v0/default` 回退至 `JWT_SECRET`）。
+- **DEK 与上下文绑定加密**：每条加密记录动态生成随机 256-bit DEK 与 96-bit（12 字节）IV，分别采用 **AES-256-GCM** 加密明文与包裹 DEK，并传入 `${userId}:totp_secret` / `${userId}:totp_recovery_keys` 作为附加认证数据（AAD）防止跨账号/跨字段密文替换。
 
 ```mermaid
 flowchart TD
-    KEK["密钥加密密钥 (KEK_v1 / KEK_v2)<br/>(保存在安全环境变量或 Cloudflare Secrets 中)"]
-    DEK["数据加密密钥 (DEK)<br/>(为每批日志或会话动态独立生成)"]
-    PAYLOAD["核心敏感数据 / 密文载荷"]
+    KEK["密钥加密密钥 (KEK_v1 / KEK_v2)<br/>(HKDF-SHA256 派生，保存在环境变量或 Secrets 中)"]
+    DEK["单记录数据加密密钥 (DEK)<br/>(256-bit CSPRNG 随机生成，AES-256-GCM 包裹)"]
+    PAYLOAD["MFA TOTP 密钥与恢复码<br/>(AES-256-GCM + AAD 绑定加密)"]
 
-    KEK -->|"加密 / 解密"| DEK
+    KEK -->|"封装 / 解封"| DEK
     DEK -->|"加密 / 解密"| PAYLOAD
 ```
 
 ### 无感平滑密钥轮换
-1. 服务端自动加载最高版本的密钥（如 `KEK_v2`）加密所有新写入的数据。
-2. 历史老数据仍可使用旧版 `KEK_v1` 或兼容的 `JWT_SECRET`（v0）无缝解密。
-3. 伴随数据更新或定期维护任务，系统会自动将旧数据无缝重新加密至最新激活版本。
+1. 服务端自动加载最高版本的密钥（如 `KEK_v2`）加密所有新写入的 MFA 凭据字段。
+2. 历史老数据仍可使用旧版 `KEK_v1` 或 `JWT_SECRET`（`v0` 兼容回退）正常解密。
+3. 当读取或轮换凭据时，记录会自动使用当前活跃版本的 KEK 重加密包裹 DEK 并写回，无需停机迁移。
 
 ---
 
-## 3. 安全环境变量速查
+## 3. 密码学算法与凭据规范总览
+
+以下按功能域汇总 **DNS Worker** 前后端及持久化层实际采用的密码原语、密钥派生参数与随机令牌机制：
+
+### 3.1 口令、PIN 码与应急恢复密钥
+
+| 凭据 / 用途 | 算法与关键参数 | 安全机制说明 |
+| :--- | :--- | :--- |
+| **主密码客户端预处理（v2）** | **PBKDF2-HMAC-SHA256**（600,000 次迭代，256-bit，盐为小写用户名）<br />登录证明：二次 **PBKDF2-HMAC-SHA256**（100,000 次迭代，`serverSalt`）+ **HMAC-SHA256**（对一次性 `nonce` 签名） | 先按 NIST SP 800-63B-4 做 NFC 规范化；登录 `v2` 流程传输一次性挑战响应证明，不传明文密码或长期静态哈希 |
+| **主密码服务端存储与校验** | **PBKDF2-HMAC-SHA256**（100,000 次迭代，256-bit，16 字节 CSPRNG 随机盐） | 盐与摘要拼接后 Base64 存储，采用恒定时间字节比较校验；无密码账号生成 64 字符 CSPRNG 占位串后再哈希 |
+| **密码泄露 k-匿名检查** | **SHA-1**（本地截断前 5 位 hex 前缀） | 注册与改密前本地计算 SHA-1 前缀并查询 Have I Been Pwned Range API，仅发送前 5 位哈希前缀 |
+| **锁屏 PIN 码（4 位数字）** | 设置：**PBKDF2-HMAC-SHA256**（600,000 次迭代，256-bit，小写 `userId` 作盐）<br />解锁：**PBKDF2-HMAC-SHA256**（10,000 次迭代，256-bit，小写 `nonce` 作盐） | 解锁采用 Nonce 挑战-响应 + 恒定时间比对；兼容旧版 Base64 SHA-256+Salt / PBKDF2 并在验证成功时自动升级 |
+| **128-bit BIP-39 恢复助记词** | 格式：**12 个 BIP-39 英文单词**（128-bit CSPRNG 熵 + 4-bit **SHA-256** 校验和；兼容旧版 30 位模 11 数字密钥）<br />存储：每密钥 16 字节随机加盐 **SHA-256**（`v2:<salt>:<digest>`）+ 服务端信封加密 | 统一规范化并带随机盐计算 SHA-256 后加密存库，所有输入框提交前强制执行校验和校验，单次使用后立即自动轮换 |
+
+### 3.2 多因素认证（MFA）、令牌与会话安全
+
+| 组件 / 用途 | 算法与关键参数 | 安全机制说明 |
+| :--- | :--- | :--- |
+| **TOTP 动态口令（RFC 6238）** | **HMAC-SHA1**（20 字节 / 160-bit CSPRNG 密钥 Base32 编码，30 秒步长，6 位动态截断）<br />传输哈希：**SHA-256**（`token + uuidSalt`） | 允许 ±1 个时间步长并记录 90 秒单次防重放键；客户端提交可先做加盐 SHA-256 哈希传输 |
+| **WebAuthn / Passkey** | **ES256**（COSE `-7`：ECDSA P-256 + SHA-256，支持 DER 转 IEEE P1363）<br />**RS256**（COSE `-257`：RSASSA-PKCS1-v1_5 + SHA-256）<br />RP ID / ClientData 摘要：**SHA-256** | 校验 `rpIdHash`、`challenge`、`origin`、HTTPS、UP/UV 标志与单调递增 `signCount`，并启用 **PRF 扩展**用于客户端 E2EE 密钥解封 |
+| **JWT 访问令牌** | 密钥派生：**SHA-256**（`${JWT_SECRET}:DNS_WORKER_JWT_KEY_SALT_v1` → 256-bit）<br />签名算法：**HMAC-SHA512（HS512）** | 拒绝预设占位密钥与空密钥，验证签名及 `exp` 过期时间 |
+| **会话审计脱敏哈希** | **加盐 SHA-256**（`dns-worker-session-v2:${userId}:${sessionId}`） | 生成域隔离加盐 `sessionHash` 用于活动日志去标识化关联，避免日志直接记录明文 Session ID |
+| **随机凭据与路由分片** | Access Key：`crypto.getRandomValues` 无偏采样 **z-base-32** 字符集<br />Session ID / Nonce / CSRF：Web Crypto CSPRNG<br />DO 分片路由：32-bit **FNV-1a**（非密码学哈希） | z-base-32 掩码 `0x1f` 消除取模偏差；`AccessKeyRegistry` Durable Object 通过 FNV-1a 均匀分片至 16 个实例 |
+
+### 3.3 日志端到端加密（E2EE）与传输保护
+
+| 层级 | 算法与关键参数 | 安全机制说明 |
+| :--- | :--- | :--- |
+| **CNSA 2.0 后量子 E2EE（当前标准 `v3`）** | KEM：**ML-KEM-1024**（NIST FIPS 203 纯格密码；1568B 公钥 / 1568B `BLOB` 密文 / 32B 共享秘密 / 64B 私钥种子）<br />DEK 派生：**HKDF-SHA384**（`info: "obex-cnsa2-dek-v3"` → 256-bit AES-GCM）<br />日志密文：**AES-256-GCM**（12 字节随机 IV） | DEK 仅驻留 Worker Isolate 内存并按 `E2EE_DEK_TTL_SEC`（默认 4 小时）定时轮换，数据库仅以二进制 `BLOB` 存 `kem_ct`；更多细节见 [关于后量子抵御](/DNS-Worker/zh-cn/advanced/pqc-e2ee/) |
+| **历史 E2EE（兼容模式 `v1`/`v2`）** | `v2`：**P256-MLKEM768**（1249B 公钥 / 1153B 密文）+ **HKDF-SHA256**（`info: "obex-pqc-dek-v2"`）<br />`v1`：**ECDH P-256**（单条临时密钥对）+ **AES-256-GCM**（256-bit，12 字节 IV） | 兼容解密升级前的历史 `P256-MLKEM768`（`v2`）与 `ECDH P-256`（`v1`）加密日志（轮换密钥时自动携带旧密钥种子） |
+| **客户端私钥包裹（Key Wrapping）** | Passkey 模式：**WebAuthn PRF** 扩展（32 字节账户/Profile 盐导出 KEK）+ **AES-256-GCM**<br />恢复密钥模式：**HKDF-SHA256**（`hkdf-v1`，16 字节随机盐；兼容历史 `pbkdf2-v1` 10 万轮回退）+ **AES-256-GCM** | 在独立 Web Worker（`e2eeCrypto.worker.ts`）内执行解封与解密，关键缓冲区使用后执行内存清零 |
+| **传输安全与 ECH** | DoH（HTTPS）与 DoT（TLS；Serverfull 使用 `node:crypto` `X509Certificate` 校验证书及通配符域名）<br />Best-Effort ECH：**RFC draft-13（`0xfe0d`）** `ECHConfigList` 外层 `public_name` 重写 | 在保留上游 KEM 公钥与加密套件参数的前提下重写外层 SNI 域名前置域 |
+
+---
+
+## 4. 安全环境变量速查
 
 在 `.env`（Serverfull 模式）中配置，或在 Cloudflare Workers 中通过 `wrangler secret put <NAME>` 设置。
 
 ### `JWT_SECRET`
 - **类型**：`string`（至少 32 字符）
-- **职责**：令牌签名根密钥与 KEK_v0 信封加密基础后备。
+- **职责**：签发与验证活跃 Access Token JWT 的核心密钥，并在未配置 `KEK_v1+` 时充当 `v0` 信封加密兼容回退密钥。
 - **安全要求**：必须使用高强度密码学伪随机数生成，严禁使用弱口令。
 - **生成方式**：
   ```bash
@@ -84,7 +125,7 @@ flowchart TD
 
 ### `KEK_v1`, `KEK_v2`, ...
 - **类型**：`string`（至少 32 字符）
-- **职责**：多版本信封加密主密钥。
+- **职责**：用于服务端 MFA 凭据信封加密的多版本主密钥。
 - **配置范例**：
   ```ini
   KEK_v1=c3VwZXJzZWNyZXRrZXl2MWV4YW1wbGUxMjM0NTY3ODk=
@@ -92,17 +133,12 @@ flowchart TD
   ```
   系统会自动识别数字最大的版本（`v2`）作为当前加密密钥，同时保留对旧版本的解密支持。
 
-### `SERVERFULL_API_KEY`
-- **类型**：`string`
-- **职责**：独立服务器 API 管理令牌，以及 Cloudflare Worker 调用独立服务器时的鉴权凭据。
-- **请求头**：`Authorization: Bearer <SERVERFULL_API_KEY>`。
-
-### `ADMIN_PASSWORD`
-- **类型**：`string`
-- **职责**：初次部署时系统预设的管理员密码。初始化创建后凭据将安全加密存储于数据库中。
+### `E2EE_DEK_TTL_SEC`
+- **类型**：`number`（默认：`14400` 秒 = 4 小时；合法范围夹紧在 `60`s ~ `604800`s）
+- **职责**：控制 E2EE 临时日志加密 DEK 在服务端 Isolate 内存中的轮换时间窗（超时后重新封装并向 `kem_keys` 写入二进制 `BLOB` 密文）。
 
 ### `ACCESS_TOKEN_EXPIRATION_MINUTES`
-- **类型**：`number`（默认：`10`）
+- **类型**：`number`（`wrangler.toml` 与 `.env.serverfull` 中配置为 `1` 分钟；未配置时代码内默认回退为 `10` 分钟）
 - **职责**：Access JWT 令牌的有效期（分钟）。
 
 ### `SESSION_ABSOLUTE_MAX_MINUTES` / `OPTIONAL_SESSION_ABSOLUTE_MAX_DAYS`

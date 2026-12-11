@@ -27,7 +27,7 @@ export function printHelp(): void {
     commands: [
       { label: 'status', desc: 'Inspect service runtime status and database health' },
       { label: 'ech', desc: 'Display active ECH configuration, outer SNI, and DNS RR records' },
-      { label: 'config [action]', desc: 'Manage configuration (show, path, init, template)' },
+      { label: 'config [action]', desc: 'Manage configuration (show, edit, sync, path, init, template)' },
       { label: 'reset', desc: 'Restore default .env configuration and wipe database (requires confirmation)' },
       { label: 'service <action>', desc: 'Manage background service (install, start, stop, restart, enable, disable, status, logs, uninstall)' }
     ],
@@ -37,12 +37,13 @@ export function printHelp(): void {
       { label: '-p, --port, --http-port <number>', desc: 'Plain HTTP Web Dashboard & DoH port (default: 10080)' },
       { label: '--https-port <number>', desc: 'Secure HTTPS Web Dashboard & DoH port (default: 10443)' },
       { label: '--disable-https', desc: 'Disable HTTPS Web Dashboard server' },
-      { label: '--dns-port <number>', desc: 'Classic UDP DNS port (default: 53)' },
+      { label: '--dns-port <number>', desc: 'Classic UDP & TCP DNS port (default: 53)' },
       { label: '--dot-port <number>', desc: 'DoT (DNS over TLS) port (default: 853)' },
       { label: '--dot-domain <domain>', desc: 'Base domain name for DoT & HTTPS service (e.g. dns.example.com)' },
       { label: '--ech-enabled <boolean>', desc: 'Enable or disable ECH broadcast (true/false, default: true)' },
       { label: '--ech-config <base64>', desc: 'Custom Base64-encoded ECHConfigList' },
       { label: '--ech-fronting-domain <domain>', desc: 'ECH outer SNI fronting domain (default: cloudflare-ech.com)' },
+      { label: '--min-http-version <ver>', desc: 'Minimum allowed HTTP version for DoH (1.0, 1.1, 2, 3; default: 1.1)' },
       { label: '-h, --host <address>', desc: 'Network address to bind (default: 0.0.0.0)' },
       { label: '--database-service <D1|Turso|File>', desc: 'Database engine (default: File in Serverfull, D1 in Serverless)' },
       { label: '--db <path>', desc: `SQLite database file path (default: ${getDefaultDbPath()})` },
@@ -53,7 +54,9 @@ export function printHelp(): void {
       { label: '--dns-cache-size <number>', desc: 'In-memory DNS resolution cache capacity (default: 20000)' },
       { label: '--runtime <auto|node|bun>', desc: 'Execution runtime engine (default: auto, prefers Bun >= 1.4.0 with Node.js fallback)' },
       { label: '--disable-udp', desc: 'Disable Classic UDP DNS server' },
+      { label: '--disable-tcp', desc: 'Disable Classic TCP DNS server' },
       { label: '--disable-dot', desc: 'Disable DoT server' },
+      { label: '--force-pqc', desc: 'Enforce strict PQC-only TLS 1.3 (X25519MLKEM768) for inbound & outbound connections' },
       { label: '-u, --user <username>', desc: 'User account to run background service as (default: current invoking user)' },
       { label: '-v, --version', desc: 'Display version number' },
       { label: '--help', desc: 'Display this help message' }
@@ -62,12 +65,14 @@ export function printHelp(): void {
       { label: 'PORT / HTTP_PORT / SERVERFULL_HTTP_PORT', desc: 'Plain HTTP Web Dashboard & DoH port' },
       { label: 'HTTPS_PORT / SERVERFULL_HTTPS_PORT', desc: 'Secure HTTPS Web Dashboard & DoH port' },
       { label: 'SERVERFULL_DISABLE_HTTPS', desc: 'Disable HTTPS Web Dashboard server' },
-      { label: 'DNS_PORT / SERVERFULL_UDP_PORT', desc: 'Classic UDP DNS port' },
+      { label: 'DNS_PORT / SERVERFULL_UDP_PORT', desc: 'Classic UDP & TCP DNS port' },
       { label: 'DOT_PORT / SERVERFULL_DOT_PORT', desc: 'DoT port' },
       { label: 'SERVERFULL_DOT_DOMAIN / DOT_DOMAIN', desc: 'Base domain name for DoT & HTTPS service' },
       { label: 'SERVERFULL_ECH_ENABLED', desc: 'Enable or disable ECH (true/false)' },
       { label: 'SERVERFULL_ECH_CONFIG', desc: 'Custom Base64-encoded ECHConfigList' },
       { label: 'SERVERFULL_ECH_FRONTING_DOMAIN', desc: 'Fronting domain for ECH outer SNI' },
+      { label: 'MIN_HTTP_VERSION', desc: 'Minimum allowed HTTP version for DoH (1.0, 1.1, 2, 3; default: 1.1)' },
+      { label: 'FORCE_PQC / SERVERFULL_FORCE_PQC', desc: 'Enforce strict PQC-only TLS 1.3 (X25519MLKEM768) for inbound & outbound connections (true/false; default: false)' },
       { label: 'DATABASE_SERVICE', desc: 'Database engine (D1, Turso, File. Default: File)' },
       { label: 'DB_PATH / SERVERFULL_DB_PATH', desc: 'SQLite database file path' },
       { label: 'TURSO_DATABASE_URL / TURSO_URL', desc: 'Turso / libSQL database URL (e.g. libsql://your-db.turso.io)' },
@@ -80,7 +85,8 @@ export function printHelp(): void {
     tip: [
       "Run 'dns-worker status' to inspect active runtime status, port availability, and database health.",
       "Run 'dns-worker ech' to view active ECH configuration, outer SNI, and RFC 9460 DNS records.",
-      "Run 'dns-worker config init' to create an editable .env configuration file.",
+      "Run 'dns-worker config edit' to open the active .env configuration file in your default editor.",
+      "Run 'dns-worker config sync' to append any newly added template fields without overwriting existing values.",
       process.platform === 'win32'
         ? "Run 'dns-worker service install' (in Administrator terminal) to run as a persistent Windows background service."
         : "Run 'sudo dns-worker service install' to run as a persistent background Linux systemd service."

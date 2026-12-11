@@ -34,23 +34,23 @@ flowchart TD
         M1["1. 清理超出设定保留天数的历史日志"]
         M2["2. 检索并清理连续 30 天不活跃账号的历史日志"]
         M3["3. 作废并清理过期的 Web 登录 Session 与 Refresh 凭据"]
-        M4["4. 执行 SQLite WAL 检查点整理与 VACUUM 空间压缩"]
+        M4["4. 定期执行 WAL 检查点 (PASSIVE, 10 分钟) 与 PRAGMA optimize (6 小时)"]
         M1 --> M2 --> M3 --> M4
     end
 ```
 
 - **Cloudflare Workers 模式**：通过 Cloudflare Cron Triggers（`scheduled(event, env, ctx)` 入口）定时触发。
-- **独立服务器模式 (Serverfull Node.js / Bun)**：由进程内置的高精度定时调度器常驻调度。
+- **独立服务器模式 (Serverfull Node.js / Bun)**：由进程内置的 60 秒非重叠定时调度器常驻触发（`VACUUM INTO` 仅在捕获数据库快照时执行）。
 
 ---
 
 ## 3. 日志批处理缓冲器
 
-若每产生一次 DNS 解析就同步执行一次数据库 `INSERT`，在高并发下会导致极高 I/O 阻塞。DNS Worker 采用了内存队列批量提交机制：
+若每产生一次 DNS 解析就同步执行一次数据库 `INSERT`，在并发场景下会显著增加事务锁竞争。DNS Worker 采用了内存队列批量提交机制：
 
-- 解析完成的日志先推入高并发内存队列。
-- 当积压条数达到阈值（`LOG_BATCH_SIZE`）或时间到达窗口（`LOG_FLUSH_INTERVAL_MS`）时，单次事务批量写入数据库。
-- 内存队列设有背压保护上限，杜绝流量突增引发的内存溢出。
+- 解析完成的日志先推入内存缓冲队列。
+- 由内部常量控制批量刷盘时机：积压条数达到 `MAX_BATCH_SIZE = 40` 行或距离上次刷新超过 `FLUSH_INTERVAL_MS = 10` 秒时，单次事务批量写入数据库。
+- 内存队列设有容量上限，防止流量突增导致内存持续增长。
 
 ---
 
@@ -66,7 +66,7 @@ flowchart TD
 | **管理员默认保留** (`DEFAULT_LOG_RETENTION_DAYS`) | **7 天** | **180 天** | 物理磁盘拥有充裕存储，默认提供更长审计周期。 |
 | **普通用户最长保留** (`NORMAL_USER_MAX_LOG_RETENTION_DAYS`) | **7 天** | **30 天** | 限制多租户场景下普通成员日志对总容量的消耗。 |
 | **普通用户默认保留** (`NORMAL_USER_DEFAULT_LOG_RETENTION_DAYS`) | **1 天** | **7 天** | 最小化多用户共享环境的初始数据沉淀。 |
-| **单配置最大日志行数** (`MAX_LOGS_PER_PROFILE`) | **500,000 行** | **5,000,000 行** | 防止单接入点瞬时高频解析导致数据库熔断崩溃。 |
+| **单配置日志行配额** (`MAX_LOGS_PER_PROFILE`) | **500,000 行** | **5,000,000 行** | 环境与配额架构中的预留上限参数（写入路径暂未启用硬拦截熔断）。 |
 | **单次批量清理上限** (`LOG_CLEANUP_BATCH_LIMIT`) | `1000` 行/轮 | `1000` 行/轮 | 避免 Cron 定时清理单次耗时过长触发执行超时。 |
 | **每日清理最大删除配额** (`LOG_CLEANUP_DAILY_BUDGET`) | `20,000` 行/天 | `20,000` 行/天 | 预留 80% 写入预算给正常业务，不耗尽 D1 免费额度。 |
 | **账号闲置废弃阈值** (`INACTIVITY_THRESHOLD_DAYS`) | `180` 天 | `180` 天 | 判定长期废弃休眠账号的期限（基于连续无解析活动时间判定）。 |
@@ -95,7 +95,7 @@ flowchart TD
 #### `MAX_LOGS_PER_PROFILE`
 - **支持模式**：Serverless 与 Serverfull
 - **默认值**：Serverless 为 `500000`（50 万行），Serverfull 为 `5000000`（500 万行）。
-- **说明**：单配置日志存储行数硬上限，充当流量突发时的断路保护器。
+- **说明**：配置与模式定义中的单配置日志行预算参数；当前版本日志写入链路尚未将其作为实时丢弃熔断条件。
 
 ---
 
@@ -119,13 +119,13 @@ flowchart TD
 - **默认值**：默认登录态 `1440` 分钟（24 小时），勾选“保持登录”为 `7` 天
 - **说明**：Web 仪表盘操作会话有效期。
 
-#### `ACCESS_TOKEN_EXPIRATION_MINUTES` 与 `RTR_GRACE_WINDOW_MS`
-- **默认值**：Access Token 为 `1` 分钟，RTR 并发容错窗口为 `15000` 毫秒（15 秒）
-- **说明**：零信任凭据轮换参数，有效杜绝凭据重用，同时兼顾浏览器多标签页平滑过渡。
+#### `ACCESS_TOKEN_EXPIRATION_MINUTES`
+- **默认值**：`wrangler.toml` 与 `.env.serverfull` 中配置为 `1` 分钟（未配置时代码内回退值为 `10` 分钟）；Refresh Token Rotation（RTR）在 `src/api/auth/session.ts` 内置固定 `15` 秒并发容错窗口。
+- **说明**：用于控制短期 Access Token 生命周期，配合内置 RTR 容错窗口避免浏览器多标签页并发刷新时误登出。
 
-#### `AUTO_VACUUM` 与 `SQLITE_JOURNAL_MODE` *(仅 Serverfull)*
-- **默认值**：`WAL`（预写日志模式）
-- **说明**：本地 SQLite 引擎存储参数，保障高并发读写性能与崩溃自愈韧性。
+#### SQLite 引擎固定参数 *(Serverfull 内置)*
+- **固定配置**：`PRAGMA journal_mode = WAL;` 与 `PRAGMA synchronous = NORMAL;`（直接固化在 `src/serverfull/db.ts`，非环境变量控制）。
+- **说明**：Serverfull 本地 SQLite 引擎的默认并发读写与持久化设置。
 
 ---
 
@@ -140,12 +140,12 @@ flowchart TD
 | 使用场景（以每 1,000 次 DNS 请求计） | 读取行数（L1/L2 缓存热命中） | 读取行数（冷启动 / 含小时 Cron 聚合） | 写入行数（D1 / Serverfull SQLite） | 写入行数（TursoDB / Limbo） | 主要开销构成说明 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **未启用 E2EE（明文全量记录）** | **~0 – 50** | **~1,200 – 6,000** | **~1,020 – 1,150** | **~2,020 – 2,150** | 每条请求写 1 条 `logs`，每小时 Cron 扫描当小时日志统一写入 `hourly_rollups`（`action`/`client`/`dest`/`domain`/`isp`）。 |
-| **启用 E2EE（`P256-MLKEM768`，全量记录）** | **~0 – 60** | **~1,050 – 3,000** | **~1,005 – 1,090** | **~2,005 – 2,090** | `logs` 载荷端到端加密；Cron 仅汇总明文 `action` 桶，跳过冗余加密 rollup。额外仅在**每个活跃隔离 / 每小时轮换 1 次 `kem_keys`**（约 3–4 行/个）。 |
+| **启用 E2EE（`ML-KEM-1024`，全量记录）** | **~0 – 60** | **~1,050 – 3,000** | **~1,005 – 1,090** | **~2,005 – 2,090** | `logs` 载荷端到端加密；Cron 仅汇总明文 `action` 桶，跳过冗余加密 rollup。额外仅在**每个活跃隔离 / `E2EE_DEK_TTL_SEC`（默认 4 小时）写入 1 次二进制 `BLOB` `kem_keys`**（约 3–4 行/个）。 |
 | **开启跳过放行日志（`skip_log_on_pass`，按 ~35–40% 拦截率）** | **~0 – 50** | **~450 – 2,200** | **~350 – 450** | **~700 – 850** | 常规 `PASS` 查询直接跳过 `logs` 与 `hourly_rollups`；可与明文或 E2EE 组合使用（若启用 E2EE 另计少量 `kem_keys`）。 |
 | **零日志模式（`log_retention_days = 0`）** | **~0 – 50** | **~0 – 500** | **~1 – 3** | **~2 – 5** | 完全跳过 `logs`、`hourly_rollups` 与 `kem_keys` 写入，仅保留每小时节流 1 次的 `users.last_active_at` 活跃度更新。 |
 
 ### 计费与容量评估要点
 
-- **Serverless E2EE 隔离复用度**：为保证零知识前向安全，服务端 DEK 仅保存在 Isolate 内存中（最长 1 小时）。在流量连续、Isolate 复用率高或 Serverfull 模式下，每千次请求往往仅生成 **1 个 `kem_key`（3–4 行）**；若请求分散在多个边缘节点冷启动中，会按冷启动次数生成对应数量的 `kem_keys`。
+- **Serverless E2EE 隔离复用度**：为保证零知识前向安全，服务端 DEK 仅保存在 Isolate 内存中（由环境变量 `E2EE_DEK_TTL_SEC` 控制，默认 4 小时）。在流量连续、Isolate 复用率高或 Serverfull 模式下，每个窗口往往仅生成 **1 个二进制 `BLOB` `kem_key`（3–4 行）**；若请求分散在多个边缘节点冷启动中，会按冷启动次数生成对应数量的 `kem_keys`。
 - **日志过期删除的延迟写入**：当历史日志超过 `log_retention_days` 时，定时任务 `LogRetentionModel.cleanupGlobal()` 会按 `LOG_CLEANUP_DAILY_BUDGET`（默认每日上限 `20,000` 行）分批清理，每条到期日志最终还会产生 **1–2 行删除写入**。
 - **月度额度快速估算**：以 Turso Free 每月 `10M` 写入配额为例，若每天约 `100,000` 次 DNS 请求且全量开启日志与 E2EE，日均写入约 `~205K 行/天`（月计 `~6.15M`），可稳定支撑完整一个月；若同时启用 `skip_log_on_pass`，日均写入可进一步降至约 `~75K 行/天`（月计 `~2.25M`）。

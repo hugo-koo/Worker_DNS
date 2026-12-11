@@ -47,6 +47,17 @@ export class KeyStore {
   }
 
   /**
+   * Refreshes the idle activity timestamp for an already-unlocked key without exposing key material.
+   * Returns false when no unlocked key is held or if the previous residency window already expired.
+   */
+  touch(now: number = Date.now()): boolean {
+    if (this.unlockedKeys.size === 0) return false;
+    if (this.expireIfIdle(now)) return false;
+    this.lastAccessedAt = now;
+    return true;
+  }
+
+  /**
    * Checks whether an unlocked key has exceeded its idle residency window and purges if expired.
    */
   private expireIfIdle(now: number = Date.now()): boolean {
@@ -101,11 +112,23 @@ export class KeyStore {
     if (!serverPublicKeyJson) return true;
     try {
       const parsed = typeof serverPublicKeyJson === "string" ? JSON.parse(serverPublicKeyJson) : serverPublicKeyJson;
-      const serverIsPqc = parsed.alg === "P256-MLKEM768" || Boolean(parsed.pqc_pk);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const keyIsPqc = "seedBase64" in sk || (sk as any).alg === "P256-MLKEM768";
-      if (serverIsPqc && !keyIsPqc) {
-        return false;
+      const serverAlg =
+        parsed.alg === "ML-KEM-1024"
+          ? "ML-KEM-1024"
+          : parsed.alg === "P256-MLKEM768" || Boolean(parsed.pqc_pk)
+          ? "P256-MLKEM768"
+          : "ECDH-P256";
+
+      if (!("seedBase64" in sk)) {
+        return serverAlg === "ECDH-P256";
+      }
+
+      const skAlg = sk.alg || "P256-MLKEM768";
+      if (serverAlg === "ML-KEM-1024") {
+        return skAlg === "ML-KEM-1024";
+      }
+      if (serverAlg === "P256-MLKEM768") {
+        return skAlg === "P256-MLKEM768" || Boolean(sk.legacyV2SeedBase64);
       }
       return true;
     } catch {

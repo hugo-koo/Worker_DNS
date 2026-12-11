@@ -12,9 +12,8 @@ import type {
 import {
   validateUsername,
   validatePassword,
+  validateRecoveryKeyInput,
   checkPasswordBreached,
-  hashTotpToken,
-  hashPasswordClient,
   formatApiErrorMessage
 } from "../../utils/auth";
 import { startPasskeyAuthentication } from "../../utils/webauthn";
@@ -258,23 +257,36 @@ export const useForgotPasswordForm = ({
     e.preventDefault();
     if (!initData?.recoveryToken) return;
 
+    const payload: ForgotPasswordVerifyPayload = {
+      recoveryToken: initData.recoveryToken
+    };
+
+    if (mfaMode === "totp") {
+      const cleanToken = totpToken.replace(/\D/g, "");
+      if (cleanToken.length !== 6) {
+        setError(t("auth.totpFormatError", "Please enter a valid 6-digit code"));
+        return;
+      }
+      payload.totpToken = cleanToken;
+    } else if (mfaMode === "recovery") {
+      const validation = await validateRecoveryKeyInput(recoveryKey);
+      if (!validation.valid) {
+        setError(
+          validation.reason === "checksum_mismatch"
+            ? t("auth.recoveryChecksumFailedSubmit", "恢复密钥校验码错误，请核对后重试")
+            : validation.reason === "unknown_word"
+            ? t("auth.recoveryUnknownWordSubmit", "存在不在 BIP-39 词库中的助记词，请核对拼写")
+            : t("auth.recoveryKeyRequired", "Please enter your recovery key")
+        );
+        return;
+      }
+      payload.recoveryKey = validation.normalized;
+    }
+
     setLoading(true);
     setError("");
 
     try {
-      const payload: ForgotPasswordVerifyPayload = {
-        recoveryToken: initData.recoveryToken
-      };
-
-      if (mfaMode === "totp") {
-        const salt = crypto.randomUUID();
-        const hashHex = await hashTotpToken(totpToken, salt);
-        payload.totpTokenHash = hashHex;
-        payload.totpSalt = salt;
-      } else if (mfaMode === "recovery") {
-        payload.recoveryKey = recoveryKey.trim();
-      }
-
       const res = await verifyForgotPasswordMfa(payload);
       setResetToken(res.resetToken);
       setStep(3);
@@ -311,8 +323,7 @@ export const useForgotPasswordForm = ({
         setLoading(false);
         return;
       }
-      const clientHash = await hashPasswordClient(newPassword, username);
-      await resetPasswordWithToken(resetToken, clientHash);
+      await resetPasswordWithToken(resetToken, newPassword);
       setStep(4);
     } catch (err: unknown) {
       setError(formatApiErrorMessage(err, t));

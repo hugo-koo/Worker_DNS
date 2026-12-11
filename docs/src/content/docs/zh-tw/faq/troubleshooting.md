@@ -1,7 +1,17 @@
 ---
 title: 常見問題與排錯指引
-description: 覆蓋許可權問題 (EACCES)、DoT 證書要求、401 會話過期等常見場景。
+description: DNS Worker 常見問題排查手冊：涵蓋 Linux TLS 證書 EACCES 許可權錯誤、DoT 萬用字元證書暫停、systemd .env 路徑未生效、接入點未繫結 Fail-Open 回退與本地開發地圖快取問題。
 ---
+
+本頁彙總 **DNS Worker** 在 Serverfull 獨立部署、TLS/DoT 接入與 Cloudflare Workers 開發除錯過程中的高頻問題，提供症狀定位、根本原因與可直接執行的排查命令。
+
+| 症狀關鍵詞 | 根本原因 | 關鍵路徑 / 命令 |
+| :--- | :--- | :--- |
+| `Permission denied (EACCES)` | 非 root 服務賬號無權讀取 `0600` 私鑰 | `ssl-cert` 使用者組授權或專用證書目錄 |
+| `DoT Paused (Requires Wildcard)` | DoT SNI 分流需要 `*.domain` 萬用字元證書 | `certbot certonly -d *.your.domain -d your.domain` |
+| 修改 `.env` 重啟未生效 | `systemd` 服務讀取 `/etc/dns-worker/.env` | 用 `dns-worker config path` 確認並通過 `sudo dns-worker config edit` 編輯 |
+| 接入成功但規則與日誌未生效 | 接入點處於 `profile_id = null` 未繫結狀態 | 在 **接入點 > 管理** 重新繫結 Profile |
+| `npm run dev` 世界地圖不顯示 | 本地開發快取損壞或命中舊版 30 天快取 | 清理 `.wrangler/state/v3/cache` 並強刷瀏覽器 |
 
 ## 1. TLS 證書顯示 Permission denied (EACCES)
 
@@ -48,7 +58,7 @@ certbot certonly -d *.your.domain -d your.domain --manual --preferred-challenges
 在個人目錄編輯了 `.env` 並重啟了服務，但服務顯示未配置。
 
 ### 原因
-通過 `systemd` 託管的 Service 模式下，系統載入的環境變數檔案固定為 **/etc/dns-worker/.env**。請確保配置已寫入 `/etc/dns-worker/.env`。
+通過 `systemd` 託管的 Service 模式下，生成的服務單元會載入 `EnvironmentFile=-/etc/dns-worker/.env`，且 DNS Worker 啟動時僅載入單一優先順序生效的配置檔案（可通過 `dns-worker config path` 檢視）。請將修改寫入 `/etc/dns-worker/.env`（推薦執行 `sudo dns-worker config edit`），隨後執行 `sudo dns-worker service restart`。
 
 ---
 

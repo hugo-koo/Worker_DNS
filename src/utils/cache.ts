@@ -1,28 +1,35 @@
-let currentWorkerOrigin = "https://dns-worker.internal";
+const CANONICAL_CACHE_ORIGIN = "https://dns-worker.internal";
+const rateLimitLocks = new Map<string, Promise<unknown>>();
+
+function withRateLimitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = rateLimitLocks.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(() => {
+    if (rateLimitLocks.get(key) === cleanup) rateLimitLocks.delete(key);
+  }, () => {
+    if (rateLimitLocks.get(key) === cleanup) rateLimitLocks.delete(key);
+  });
+  rateLimitLocks.set(key, cleanup);
+  return next;
+}
 
 export const cacheUtils = {
   /**
-   * Updates the canonical origin using the incoming request URL.
-   * This ensures Cloudflare's Cache API (caches.default) stores and matches entries
-   * against the Worker's active zone, eliminating cross-zone cache drops.
-   *
-   * @param origin - The HTTP/HTTPS origin string of the active request.
+   * Retained for API compatibility; cache keys always use a fixed canonical origin
+   * so untrusted Host headers or concurrent requests cannot partition or race cache buckets.
    */
-  setOrigin(origin: string): void {
-    if (origin && (origin.startsWith("http://") || origin.startsWith("https://"))) {
-      currentWorkerOrigin = origin.replace(/\/+$/, "");
-    }
+  setOrigin(_origin: string): void {
+    // Intentionally a no-op to prevent Host-header partitioning and async race conditions.
   },
 
   /**
-   * Generates a canonical cache URL using the active Worker origin so caches.default
-   * recognizes and caches entries under the active zone.
+   * Generates a canonical cache URL using the fixed internal origin.
    *
    * @param key - Cache key identifier.
-   * @returns Formatted cache URL under the current worker origin.
+   * @returns Formatted cache URL under the canonical origin.
    */
   generateCacheUrl(key: string): string {
-    return `${currentWorkerOrigin}/__cache__/${encodeURIComponent(key)}`;
+    return `${CANONICAL_CACHE_ORIGIN}/__cache__/${encodeURIComponent(key)}`;
   },
 
   async get<T>(cache: Cache | null | undefined, key: string): Promise<T | null> {
@@ -56,22 +63,24 @@ export const cacheUtils = {
   },
 
   /**
-   * 速率限制检查 (滑动窗口)
+   * 速率限制检查 (滑动窗口，带本地并发队列锁)
    */
   async isRateLimited(cache: Cache | null | undefined, key: string, limit: number, windowSec: number): Promise<boolean> {
     if (!cache) return false;
     const cacheKey = `ratelimit:${key}`;
-    const current = await this.get<{ count: number, reset: number }>(cache, cacheKey);
-    
-    const now = Math.floor(Date.now() / 1000);
-    if (!current || now > current.reset) {
-      await this.set(cache, cacheKey, { count: 1, reset: now + windowSec }, windowSec);
+    return withRateLimitLock(cacheKey, async () => {
+      const current = await this.get<{ count: number, reset: number }>(cache, cacheKey);
+
+      const now = Math.floor(Date.now() / 1000);
+      if (!current || now > current.reset) {
+        await this.set(cache, cacheKey, { count: 1, reset: now + windowSec }, windowSec);
+        return false;
+      }
+
+      if (current.count >= limit) return true;
+
+      await this.set(cache, cacheKey, { count: current.count + 1, reset: current.reset }, Math.max(1, current.reset - now));
       return false;
-    }
-
-    if (current.count >= limit) return true;
-
-    await this.set(cache, cacheKey, { count: current.count + 1, reset: current.reset }, Math.max(1, current.reset - now));
-    return false;
+    });
   }
 };

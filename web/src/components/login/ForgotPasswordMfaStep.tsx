@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { FormGroup, Button, Intent, Callout } from "@blueprintjs/core";
 import { Key, ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -64,6 +64,8 @@ export const ForgotPasswordMfaStep: React.FC<ForgotPasswordMfaStepProps> = ({
   onClose
 }) => {
   const { t } = useTranslation();
+  const [hasSwitchedMfaMode, setHasSwitchedMfaMode] = useState<boolean>(false);
+  const [isRecoveryValid, setIsRecoveryValid] = useState<boolean>(false);
 
   if (!initData.can_reset) {
     return (
@@ -145,7 +147,7 @@ export const ForgotPasswordMfaStep: React.FC<ForgotPasswordMfaStepProps> = ({
                 value={totpToken}
                 onChange={setTotpToken}
                 disabled={loading || passkeyLoading}
-                autoFocus={!initData.has_passkey}
+                autoFocus={!initData.has_passkey || hasSwitchedMfaMode}
               />
             </FormGroup>
           )}
@@ -154,14 +156,15 @@ export const ForgotPasswordMfaStep: React.FC<ForgotPasswordMfaStepProps> = ({
             <FormGroup
               label={t("account.totp.recoveryKeysTitle", "Recovery Key")}
               helperText={t(
-                "auth.recoveryPrompt",
-                "请输入 30 位应急恢复密钥（5 组，每组 6 位数字）"
+                "auth.recoveryPromptMnemonic",
+                "请输入 12 词 BIP-39 恢复助记词（或切换为旧版 30 位数字密钥）"
               )}
             >
               <div className="pt-2">
                 <RecoveryKeyInput
                   value={recoveryKey}
                   onChange={setRecoveryKey}
+                  onValidityChange={(valid) => setIsRecoveryValid(valid)}
                   disabled={loading || passkeyLoading}
                   autoFocus
                 />
@@ -173,9 +176,10 @@ export const ForgotPasswordMfaStep: React.FC<ForgotPasswordMfaStepProps> = ({
             {initData.has_totp && initData.has_recovery_keys && (
               <button
                 type="button"
-                onClick={() =>
-                  setMfaMode(mfaMode === "totp" ? "recovery" : "totp")
-                }
+                onClick={() => {
+                  setHasSwitchedMfaMode(true);
+                  setMfaMode(mfaMode === "totp" ? "recovery" : "totp");
+                }}
                 className="text-blue-600 hover:underline bg-transparent border-none cursor-pointer p-0"
               >
                 {mfaMode === "totp"
@@ -191,7 +195,11 @@ export const ForgotPasswordMfaStep: React.FC<ForgotPasswordMfaStepProps> = ({
             intent={initData.has_passkey ? Intent.NONE : Intent.PRIMARY}
             type="submit"
             loading={loading}
-            disabled={passkeyLoading}
+            disabled={
+              passkeyLoading ||
+              (mfaMode === "totp" && totpToken.replace(/\D/g, "").length !== 6) ||
+              (mfaMode === "recovery" && !isRecoveryValid)
+            }
             className="rounded-xl font-semibold"
           >
             {t("auth.verifyIdentity", "Verify Identity")}

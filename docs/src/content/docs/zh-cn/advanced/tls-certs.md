@@ -1,9 +1,9 @@
 ---
 title: TLS 证书配置与权限安全最佳实践
-description: 配置 Let's Encrypt 证书、普通用户权限安全、ssl-cert 组授权与通配符要求。
+description: 配置 DNS Worker Serverfull 模式的 TLS 证书（HTTPS 10443 与 DoT 853）、Let's Encrypt ssl-cert 组授权、非 root 最小权限与 *.domain 通配符要求。
 ---
 
-启用 HTTPS Web 控制台（端口 10443）与 DoT（端口 853）需要配置 TLS 证书。
+**DNS Worker** 在 Serverfull 独立部署模式下启用内置 HTTPS Web 控制台（端口 `10443`）与 DoT 服务（端口 `853`）时，需配置有效的 TLS 证书。
 
 > [!TIP]
 > 若您仅需要为 Web 管理面板与 DoH 提供 HTTPS 支持，可免去在 DNS Worker 内部配置证书的步骤，直接使用 **Caddy** 或 **Nginx** 反向代理 `10080`（HTTP）端口。详见 [使用 Caddy 或 Nginx 反向代理 HTTP](/DNS-Worker/zh-cn/deployment/serverfull/#使用-caddy-或-nginx-反向代理-http10080-端口)。
@@ -13,9 +13,9 @@ description: 配置 Let's Encrypt 证书、普通用户权限安全、ssl-cert �
 在 `/etc/dns-worker/.env` 中配置证书与私钥路径：
 
 ```ini
-SERVERFULL_TLS_CERT_PATH=/etc/letsencrypt/live/example.com/fullchain.pem
-SERVERFULL_TLS_KEY_PATH=/etc/letsencrypt/live/example.com/privkey.pem
-SERVERFULL_DOT_DOMAIN=example.com
+SERVERFULL_TLS_CERT_PATH=/etc/letsencrypt/live/dns.example.com/fullchain.pem
+SERVERFULL_TLS_KEY_PATH=/etc/letsencrypt/live/dns.example.com/privkey.pem
+SERVERFULL_DOT_DOMAIN=dns.example.com
 ```
 
 ---
@@ -23,14 +23,14 @@ SERVERFULL_DOT_DOMAIN=example.com
 ## 权限安全问题与最佳实践
 
 ### 为什么会出现 Permission Denied (EACCES)？
-Certbot 默认生成的私钥文件权限为 `0600 (root:root)`，父目录为 `0700`。
+Certbot 默认生成的私钥文件权限为 `0600 (root:root)`（实际文件位于 `archive/` 并从 `live/` 建立符号链接），父目录为 `0700`。
 而 DNS Worker 的后台守护进程默认以普通用户（如 `hugo`）运行以降低安全风险，直接访问会导致操作系统拒绝访问。
 
 :::caution[警惕安全隐患]
 **绝不推荐将私钥设置为全局可读（如 `chmod 644`）**！这样会让主机上的其他进程或脚本都能窃取 TLS 私钥。
 :::
 
-### 推荐方案 1：使用标准 `ssl-cert` 用户组授权（最优雅）
+### 推荐方案 1：使用标准 `ssl-cert` 用户组授权（推荐）
 
 Debian / Ubuntu 原生提供了专用的 `ssl-cert` 组，可在不提升至 root 的前提下安全授权私钥：
 
@@ -42,6 +42,7 @@ sudo groupadd -f ssl-cert
 sudo usermod -a -G ssl-cert <username>
 
 # 3. 将证书私钥属组设为 ssl-cert，并严格限制为组只读 (0640)
+#    （会穿透符号链接作用到 archive/；证书续期后需通过 Certbot deploy-hook 重新同步权限）
 sudo chgrp ssl-cert /etc/letsencrypt/live/<your-domain>/privkey.pem
 sudo chmod 640 /etc/letsencrypt/live/<your-domain>/privkey.pem
 
@@ -62,8 +63,8 @@ sudo mkdir -p /etc/dns-worker/certs
 sudo chown -R <username>:<username> /etc/dns-worker/certs
 sudo chmod 700 /etc/dns-worker/certs
 
-sudo cp /etc/letsencrypt/live/<domain>/fullchain.pem /etc/dns-worker/certs/
-sudo cp /etc/letsencrypt/live/<domain>/privkey.pem /etc/dns-worker/certs/
+sudo cp /etc/letsencrypt/live/<your-domain>/fullchain.pem /etc/dns-worker/certs/
+sudo cp /etc/letsencrypt/live/<your-domain>/privkey.pem /etc/dns-worker/certs/
 sudo chown <username>:<username> /etc/dns-worker/certs/*
 sudo chmod 600 /etc/dns-worker/certs/privkey.pem
 ```
@@ -82,7 +83,7 @@ sudo dns-worker service install --user root
 
 DoT 协议通过 TLS SNI 识别并路由不同的配置 Profile（格式为 `<profileKey>.dns.example.com`）。
 - **必须配置通配符证书**（同时覆盖 `*.your.domain` 和 `your.domain`）。
-- 若配置单域名证书，HTTPS Web 面板正常工作，但 DoT 将处于暂停保护状态（`Paused (Requires Wildcard Certificate *.domain)`）。
+- 若配置单域名证书，HTTPS Web 面板正常工作，但 DoT 将处于暂停状态（`[Paused - Requires Wildcard Certificate (*.domain)]`）。
 
 ### Certbot DNS 挑战申请通配符证书示例
 

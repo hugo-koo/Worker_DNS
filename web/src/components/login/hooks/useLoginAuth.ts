@@ -8,12 +8,13 @@ import {
   formatApiErrorMessage
 } from "../../../utils/auth";
 import { setAccessToken } from "../../../utils/token";
-import { login, ApiError, migratePassword } from "../../../services";
+import { login, ApiError, migratePassword, localDb } from "../../../services";
 import { e2ee } from "../../../services/e2ee";
 
 export interface LoginCredentials {
   useEnteredPassword?: boolean;
   passkeyAssertion?: unknown;
+  totpToken?: string;
   totpTokenHash?: string;
   totpSalt?: string;
   recoveryKey?: string;
@@ -65,6 +66,7 @@ export function useLoginAuth({
       const body: {
         password?: string;
         recoveryKey?: string;
+        totpToken?: string;
         totpTokenHash?: string;
         totpSalt?: string;
         passkeyAssertion?: unknown;
@@ -72,6 +74,7 @@ export function useLoginAuth({
       } = {
         keepLoggedIn,
         passkeyAssertion: credentials.passkeyAssertion,
+        totpToken: credentials.totpToken,
         totpTokenHash: credentials.totpTokenHash,
         totpSalt: credentials.totpSalt,
         recoveryKey: credentials.recoveryKey
@@ -93,12 +96,16 @@ export function useLoginAuth({
 
       const data = await login(body);
       e2ee.clearStorage();
+      void localDb.clearAll();
+      if (typeof window !== "undefined" && "caches" in window) {
+        void caches.delete("dns-worker-logs-v1").catch(() => {});
+        void caches.delete("dns-worker-icons-v2").catch(() => {});
+      }
       if (data.accessToken) {
         setAccessToken(data.accessToken);
       }
       if (data.needsMigration && password) {
-        const clientHash = await hashPasswordClient(password, username);
-        await migratePassword(clientHash, password);
+        await migratePassword(password, password);
       }
       if (data.rotatedRecoveryKey && credentials.recoveryKey) {
         // Recovery key was used to login and automatically rotated

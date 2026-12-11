@@ -12,7 +12,7 @@ import {
   Divider
 } from "@blueprintjs/core";
 import { Lock, Key, ShieldCheck } from "lucide-react";
-import { hashPasswordClient, hashPin, hashTotpToken, PIN_REGEX, formatApiErrorMessage } from "../../../utils/auth";
+import { hashPasswordClient, hashPinV2, PIN_REGEX, formatApiErrorMessage } from "../../../utils/auth";
 import { setPin, getPasskeyAuthOptions, type VerifyIdentityPayload } from "../../../services/account";
 import type { UserInfo } from "../../../services";
 import { DigitInput, type DigitInputRef } from "../../../components/DigitInput";
@@ -86,7 +86,7 @@ export const SetupPinDialog: React.FC<SetupPinDialogProps> = ({
         }, 1500);
         return;
       }
-      const pinHashValue = await hashPin(newPin, userId);
+      const pinHashValue = await hashPinV2(newPin, userId);
 
       const verificationPayload: VerifyIdentityPayload = {};
 
@@ -101,10 +101,7 @@ export const SetupPinDialog: React.FC<SetupPinDialogProps> = ({
           setLoading(false);
           return;
         }
-        const salt = crypto.randomUUID();
-        const hashHex = await hashTotpToken(finalTotp, salt);
-        verificationPayload.totpTokenHash = hashHex;
-        verificationPayload.totpSalt = salt;
+        verificationPayload.totpToken = finalTotp;
       } else {
         if (!verifyPassword) {
           setError(t("auth.passwordRequired", "Password is required for verification"));
@@ -185,6 +182,7 @@ export const SetupPinDialog: React.FC<SetupPinDialogProps> = ({
               value={confirmPin}
               onChange={setConfirmPin}
               type="password"
+              error={confirmPin.length === 4 && newPin.length === 4 && newPin !== confirmPin}
               disabled={loading}
               onComplete={() => {
                 if (authMethod === "totp") {
@@ -299,7 +297,17 @@ export const SetupPinDialog: React.FC<SetupPinDialogProps> = ({
         <div className={Classes.DIALOG_FOOTER}>
           <div className={Classes.DIALOG_FOOTER_ACTIONS}>
             <Button onClick={handleClose}>{t("common.cancel", "Cancel")}</Button>
-            <Button type="submit" intent={Intent.PRIMARY} loading={loading}>
+            <Button
+              type="submit"
+              intent={Intent.PRIMARY}
+              loading={loading}
+              disabled={
+                !PIN_REGEX.test(newPin) ||
+                newPin !== confirmPin ||
+                (authMethod === "password" && !verifyPassword) ||
+                (authMethod === "totp" && verifyTotp.replace(/\D/g, "").length !== 6)
+              }
+            >
               {t("common.save", "Save")}
             </Button>
           </div>

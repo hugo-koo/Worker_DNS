@@ -18,30 +18,13 @@ import { generateRecoveryKey, hashRecoveryKey } from "../../lib/totp";
 import { cacheUtils } from "../../utils/cache";
 import { PASSWORD_REGEX, USERNAME_REGEX, normalizeInviteCode } from "../../utils/validator";
 import { verifyTurnstile } from "./utils";
+import { resolveAccessTokenExpirationMinutes } from "../../constants/presets";
 import { getDefaultUpstreamUrl } from "../../constants/presets";
 import { syncProfileKeysToDo } from "../../lib/accessKeyRegistry";
 import { ensureDemoDataSeeded } from "../../lib/demoMode";
 
-const PLACEHOLDER_PASSWORD_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}|;:,.<>?";
-
-/**
- * Generates a cryptographically random placeholder password for passwordless accounts.
- */
-function generatePlaceholderPassword(length: number = 64): string {
-  const charsetLen = PLACEHOLDER_PASSWORD_CHARSET.length;
-  const maxValidByte = Math.floor(256 / charsetLen) * charsetLen;
-  let result = "";
-  const buf = new Uint8Array(length * 2);
-  while (result.length < length) {
-    crypto.getRandomValues(buf);
-    for (let i = 0; i < buf.length && result.length < length; i++) {
-      if (buf[i] < maxValidByte) {
-        result += PLACEHOLDER_PASSWORD_CHARSET[buf[i] % charsetLen];
-      }
-    }
-  }
-  return result;
-}
+/** Non-verifiable sentinel stored for passwordless accounts (`has_password = 0`) to skip idle KDF work. */
+const PASSWORDLESS_SENTINEL = "!PASSWORDLESS";
 
 /**
  * Handle user registration requests (signup)
@@ -78,6 +61,17 @@ export async function handleAuthRegisterRequest(request: Request, env: Env): Pro
     return new Response("registration_disabled", { status: 403 });
   }
 
+  // 人机验证前置：在检查用户上限与校验邀请码前先完成 Turnstile 验证，防止未授权预言机枚举
+  const effectiveSecret = secretKey || env.TURNSTILE_SECRET_KEY || '';
+  if (enabled === 'true') {
+    if (!effectiveSecret) {
+      return new Response("Turnstile verification is enabled but secret key is not configured", { status: 503 });
+    }
+    if (!await verifyTurnstile(turnstileToken, effectiveSecret, clientIp)) {
+      return new Response("Verification failed", { status: 400 });
+    }
+  }
+
   // 用户数量上限拦截：如果已有用户且达到用户配额，禁止继续注册（首位管理员注册豁免）
   const rawMaxUsers = maxUsersSetting !== null ? maxUsersSetting : env.MAX_USERS;
   const maxUsers = rawMaxUsers !== undefined && rawMaxUsers !== null && rawMaxUsers !== "" ? parseInt(String(rawMaxUsers), 10) : 0;
@@ -102,16 +96,6 @@ export async function handleAuthRegisterRequest(request: Request, env: Env): Pro
     const inviteValidation = await inviteCodeModel.validateForSignup(normalizedInviteCode);
     if (!inviteValidation.valid) {
       return new Response(inviteValidation.reason, { status: 400 });
-    }
-  }
-
-  const effectiveSecret = secretKey || env.TURNSTILE_SECRET_KEY || '';
-  if (enabled === 'true') {
-    if (!effectiveSecret) {
-      return new Response("Turnstile verification is enabled but secret key is not configured", { status: 503 });
-    }
-    if (!await verifyTurnstile(turnstileToken, effectiveSecret, clientIp)) {
-      return new Response("Verification failed", { status: 400 });
     }
   }
 
@@ -148,8 +132,9 @@ export async function handleAuthRegisterRequest(request: Request, env: Env): Pro
     return new Response("jwt_secret_invalid", { status: 400 });
   }
 
-  const rawPasswordForHashing = isPasswordless ? generatePlaceholderPassword(64) : password;
-  const hashedPassword = await hashPassword(rawPasswordForHashing, 2);
+  const hashedPassword = isPasswordless
+    ? PASSWORDLESS_SENTINEL
+    : await hashPassword(password, 3);
   const userId = await userModel.generateUniqueUserId(trimmedUsername);
   const cf = (request as any).cf;
   const timezone = cf?.timezone || request.headers.get("CF-Timezone") || null;
@@ -176,7 +161,7 @@ export async function handleAuthRegisterRequest(request: Request, env: Env): Pro
         timezone,
         inviteCode: requiresInviteCode ? normalizedInviteCode : null,
         hasPassword: !isPasswordless,
-        passwordVersion: 2
+        passwordVersion: 3
       },
       isDbEmpty ? 0 : maxUsers
     );
@@ -211,8 +196,8 @@ export async function handleAuthRegisterRequest(request: Request, env: Env): Pro
     await syncProfileKeysToDo(env.DB, env, defaultProfileId);
     await ensureDemoDataSeeded(env, userId);
 
-    // Generate zero-knowledge Recovery Key; store ONLY irreversible hash in DB
-    const recoveryKey = generateRecoveryKey();
+    // Generate zero-knowledge Recovery Key; store ONLY salted irreversible hash in DB
+    const recoveryKey = await generateRecoveryKey();
     const recoveryKeyHash = await hashRecoveryKey(recoveryKey);
     await userModel.updateRecoveryKeys(userId, [{ hash: recoveryKeyHash }] as any);
     if (isPasswordless) {
@@ -226,7 +211,7 @@ export async function handleAuthRegisterRequest(request: Request, env: Env): Pro
     const csrfToken = generateId(32);
     const csrfCookie = createCsrfCookie(csrfToken, env, false);
 
-    const expMinutes = Number(env.ACCESS_TOKEN_EXPIRATION_MINUTES) || 10;
+    const expMinutes = resolveAccessTokenExpirationMinutes(env);
     const accessToken = await signJWT({ 
       userId: userId, 
       role: role, 

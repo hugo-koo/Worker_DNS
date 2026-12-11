@@ -1,6 +1,7 @@
 import { Context, DNSQuery, ProfileSettings, ResolutionResult } from "../../types";
 import { fetchGeoIP, resolveClientGeoCountry } from "../../utils/geoip";
 import {
+  buildDnsQueryVariantKey,
   computeDnsCacheKey,
   MAX_DNS_CACHE_TTL_SEC,
   setCachedDnsEntry
@@ -35,7 +36,8 @@ export function recordSuccessAndCache(
   answer: Uint8Array,
   minTTL: number,
   rawUpstreamUrl: string,
-  ecs?: string
+  ecs?: string,
+  upstreamProtocol?: string
 ): void {
   const clientIp = request.headers.get("CF-Connecting-IP") || "127.0.0.1";
 
@@ -84,6 +86,7 @@ export function recordSuccessAndCache(
             geo_country: clientCountry,
             domain: query.name,
             record_type: query.type,
+            protocol: context.protocol ?? null,
             action,
             reason: effectiveReason,
             answer: parsedAnswers.map((a) => a.data).join(", "),
@@ -92,6 +95,7 @@ export function recordSuccessAndCache(
             dest_country: destCountry,
             dest_isp: destIsp,
             upstream: rawUpstreamUrl,
+            upstream_protocol: upstreamProtocol ?? null,
             latency,
             ecs
           },
@@ -111,7 +115,7 @@ export function recordSuccessAndCache(
             Math.min(minTTL, MAX_DNS_CACHE_TTL_SEC)
           );
           const pauseExpiresMs =
-            effectiveReason === "Filtering Paused" &&
+            settings.pause_filtering?.enabled &&
             settings.pause_filtering?.expires_at &&
             settings.pause_filtering.expires_at > 0
               ? settings.pause_filtering.expires_at * 1000
@@ -119,7 +123,8 @@ export function recordSuccessAndCache(
           const cacheExpiresAt = Math.min(Date.now() + maxCacheTtlSec * 1000, pauseExpiresMs);
 
           if (answer.length >= 12 && cacheExpiresAt > Date.now() && (rcode === 0 || rcode === 3)) {
-            const cacheKey = await computeDnsCacheKey(context.profileId, query.name, query.type);
+            const cacheVariant = buildDnsQueryVariantKey(request, query.raw);
+            const cacheKey = await computeDnsCacheKey(context.profileId, query.name, query.type, cacheVariant);
             setCachedDnsEntry(cacheKey, {
               profileId: context.profileId,
               answer,
@@ -161,7 +166,8 @@ export function recordFailure(
   error: unknown,
   ecs?: string,
   diagTarget?: string,
-  diagMethod?: string
+  diagMethod?: string,
+  upstreamProtocol?: string
 ): ResolutionResult {
   let status = 0;
   let statusText: string | undefined;
@@ -210,6 +216,7 @@ export function recordFailure(
             geo_country: clientCountry,
             domain: query.name,
             record_type: query.type,
+            protocol: context.protocol ?? null,
             action: "FAIL",
             reason: failReason,
             answer: "",
@@ -218,6 +225,7 @@ export function recordFailure(
             dest_country: null,
             dest_isp: null,
             upstream: rawUpstreamUrl,
+            upstream_protocol: upstreamProtocol ?? null,
             latency: Date.now() - context.startTime,
             ecs
           },
